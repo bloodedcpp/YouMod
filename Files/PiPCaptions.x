@@ -313,7 +313,7 @@ static void YMPiPCaptureViewCue(UIView *view, NSMutableArray *key, BOOL *hasText
                          @(label.textAlignment), @(label.lineBreakMode),
                          @(label.numberOfLines), @(label.adjustsFontSizeToFitWidth),
                          @(label.minimumScaleFactor), @(label.baselineAdjustment),
-                         @(label.adjustsLetterSpacingToFitWidth)]];
+                         @(label.allowsDefaultTighteningForTruncation)]];
         // YouTube padding is private and can change with caption style.
         @try {
             [key addObject:@[[label valueForKey:@"verticalPadding"] ?: @0,
