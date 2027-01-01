@@ -189,9 +189,8 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
         YMToggle(@"Disable Envoy QUIC (Experimental)",
                  @"Default OFF. Disable QUIC for the Hamplayer Envoy transport. Restart after changing.",
                  A13EnvoyQUICOffEnabled),
-        YMToggle(@"TCP ClientHello Split (Experimental)",
-                 @"Default OFF. Experimental connection compatibility option for YouTube/CDN traffic. Restart after changing; disable if connections fail.",
-                 A13TCPClientHelloSplitEnabled),
+        YMTextSegment(@"ClientHello Split (Experimental, Restart)",
+                      A13ClientHelloSplitMode, (@[@"TCP Split", @"TLS Record Split", @"Off"]), 2),
         YMAction(@"Blocked telemetry requests",
                  @"Tap for this process's live count. Memory only; zero does not prove there is no telemetry.",
                  ^(UIViewController *vc) {

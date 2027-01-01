@@ -341,6 +341,7 @@ extern BOOL YouModA13AdaptivePreferenceEnabled(NSString *key);
 #define A13ForceLowDataMode @"YouModA13ForceLowDataMode"
 #define A13EnvoyQUICOffEnabled @"YouModA13EnvoyQUICOffEnabled"
 #define A13TCPClientHelloSplitEnabled @"YouModA13TCPClientHelloSplitEnabled"
+#define A13ClientHelloSplitMode @"YouModA13ClientHelloSplitMode"
 #define AudioTrack @"YouModAudioTrackSegment"
 // Ordered language codes for the "Selected audio track"/"Selected captions"
 // pickers (YMLanguageSelector.x). Legacy single-index keys are migrated to
