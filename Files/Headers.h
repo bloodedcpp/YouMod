@@ -61,6 +61,7 @@
 #import "Headers/YTModularPlayerBarController.h"
 #import <dlfcn.h>
 #import <Network/Network.h>
+#import <UserNotifications/UserNotifications.h>
 #import <stdint.h>
 #import "Headers/YTAppViewController+Impl.h"
 #import "Headers/YTDefaultSheetController.h"
@@ -330,6 +331,8 @@
 #define A13AnalyticsTrimEnabled @"YouModA13AnalyticsTrimEnabled"
 #define A13ShortsThrottleEnabled @"YouModA13ShortsThrottleEnabled"
 #define A13AmbientOffEnabled @"YouModA13AmbientOffEnabled"
+#define A13DeadlockFixEnabled @"YouModA13DeadlockFixEnabled"
+#define A13NotificationsOff @"YouModA13NotificationsOff"
 #define AudioTrack @"YouModAudioTrackSegment"
 // Ordered language codes for the "Selected audio track"/"Selected captions"
 // pickers (YMLanguageSelector.x). Legacy single-index keys are migrated to
@@ -582,6 +585,84 @@
 @interface CCTClearcutLogger : NSObject
 + (void)setEnabled:(BOOL)enabled;
 + (void)disableLogging;
+@end
+
+// YouTube 21.51.1: diagnostic state only, not the playback controller.
+@interface YTAppStartupReasonControllerImpl : NSObject
+- (void)receiveBackgroundTaskActiveNotification:(NSNotification *)notification;
+- (void)setPlaybackActive:(BOOL)active;
+- (void)stallDetectedWithApplicationState:(NSInteger)state elapsedTime:(NSTimeInterval)elapsedTime;
+@end
+
+@interface YTStartupNonCriticalNotificationOsSettingsEntityTask : NSObject
+- (void)executeStartupTask;
+@end
+
+@interface YTStartupNonCriticalOfflineNotificationTask : NSObject
+- (void)executeStartupTask;
+@end
+
+@interface YTNotificationOSSettingEntityControllerImpl : NSObject
+- (void)start;
+@end
+
+@interface YTOfflineNotificationControllerImpl : NSObject
+- (void)start;
+@end
+
+@interface YTNotificationRegistrationManager : NSObject
+- (BOOL)shouldRegisterWithAPNS;
+- (void)registerWithAPNS;
+- (void)setNeedsRegistrationWithTriggerIdentifier:(id)trigger;
+- (void)setNeedsRegistrationInternalRefreshWithTriggerIdentifier:(id)trigger;
+- (void)handleRegistrationUpdateSkippingAPNS:(BOOL)skipAPNS triggerIdentifier:(id)trigger;
+- (void)finishUserNotificationsRegistrationWithConfig:(id)config;
+@end
+
+@interface YTPushNotificationController : NSObject
+- (void)setupPushNotifications;
+- (void)setNeedsRegistrationWithTriggerIdentifier:(id)trigger;
+- (void)appDidBecomeActive;
+- (void)appWillEnterForeground;
+- (void)userDidChange;
+- (void)updatePushNotificationsEnabledStatus;
+- (BOOL)pushNotificationsEnabled;
+- (void)pushNotificationsEnabledLazyInit;
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completion;
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completion;
+- (void)application:(UIApplication *)application didReceiveSilentPushNotification:(NSDictionary *)userInfo fetchCompletionHandler:(void (^)(UIBackgroundFetchResult result))completion;
+@end
+
+@interface FIRMessaging : NSObject
++ (BOOL)isAutoInitEnabledWithUserDefaults:(NSUserDefaults *)defaults;
+- (BOOL)isAutoInitEnabled;
+- (void)setAutoInitEnabled:(BOOL)enabled;
+- (void)configureMessagingWithOptions:(id)options;
+- (void)didCompleteConfigure;
+- (void)start;
+- (void)configureNotificationSwizzlingIfEnabled;
+- (void)setDelegate:(id)delegate;
+- (void)setAPNSToken:(NSData *)token;
+- (void)setAPNSToken:(NSData *)token type:(NSInteger)type;
+- (NSString *)FCMToken;
+- (void)tokenWithCompletion:(void (^)(NSString *token, NSError *error))completion;
+- (void)registerWithCompletion:(void (^)(NSError *error))completion;
+- (void)retrieveFCMTokenForSenderID:(NSString *)senderID completion:(void (^)(NSString *token, NSError *error))completion;
+- (void)retrieveTokenOrFidForSenderID:(NSString *)senderID completion:(void (^)(NSString *token, NSError *error))completion;
+@end
+
+@interface GHKFirebaseCloudMessagingServiceImpl : NSObject
+- (void)startGCMWithDeviceToken:(NSData *)token;
+@end
+
+@interface GNPDeviceTokenLifecycleServiceImpl : NSObject
+- (void)application:(UIApplication *)application registerForRemoteNotificationsWithCompletionHandler:(void (^)(NSError *error))completion;
+@end
+
+@interface YTAppDelegate (YouModA13PushCallbacks)
+- (void)application:(UIApplication *)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)deviceToken;
+- (void)application:(UIApplication *)application didFailToRegisterForRemoteNotificationsWithError:(NSError *)error;
+- (void)application:(UIApplication *)application didReceiveRemoteNotification:(NSDictionary *)userInfo fetchCompletionHandler:(void (^)(UIBackgroundFetchResult result))completion;
 @end
 
 #define YT_BUNDLE_ID @"com.google.ios.youtube"
