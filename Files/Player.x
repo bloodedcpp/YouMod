@@ -1194,7 +1194,7 @@ static void YMA13RememberQuality(id owner, id<MLVideoFormatConstraint> originalC
     NSMutableDictionary *record = [ymA13QualitySnapshots objectForKey:owner];
     id current = [(MLHAMPlayerItem *)owner videoFormatConstraint];
     if (!record || current != record[@"applied"]) {
-        record = [NSMutableDictionary dictionaryWithObject:originalConstraint ?: NSNull.null forKey:@"original"];
+        record = [NSMutableDictionary dictionaryWithObject:(id)originalConstraint ?: (id)[NSNull null] forKey:@"original"];
         record[@"preferences"] = YMA13QualityPreferences();
         [ymA13QualitySnapshots setObject:record forKey:owner];
     }
