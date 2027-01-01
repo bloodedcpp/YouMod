@@ -1,4 +1,5 @@
 #import "Headers.h"
+#import "Headers/YMA13TLSDiagnostics.h"
 
 #define TweakName @"YouMod"
 
@@ -187,10 +188,19 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
                  @"Optional network fallback, default OFF; restart after changing. New foreground sessions only. Shared/existing sessions and Cronet/internal networking may bypass this filter.",
                  A13TelemetryBlockEnabled),
         YMToggle(@"Disable Envoy QUIC (Experimental)",
-                 @"Default OFF. Disable QUIC for the Hamplayer Envoy transport. Restart after changing.",
+                 @"Default OFF. Disable QUIC before the Hamplayer Envoy engine is created. Restart after changing. Other stacks may still use HTTP/3.",
                  A13EnvoyQUICOffEnabled),
         YMTextSegment(@"ClientHello Split (Experimental, Restart)",
-                      A13ClientHelloSplitMode, (@[@"TCP Split", @"TLS Record Split", @"Off"]), 2),
+                      A13ClientHelloSplitMode, (@[@"TCP+NODELAY", @"TLS Record", @"Off", @"TCP+TLS"]), 2),
+        YMAction(@"Network diagnostics",
+                 @"Tap for current hook status, ClientHello counters and observed HAM transport bytes. Memory only; restarts clear counters.",
+                 ^(UIViewController *vc) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:YMA13TLSDiagnosticSummary()
+                                                                          message:YMA13TLSDiagnosticDetails()
+                                                                   preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [vc presentViewController:alert animated:YES completion:nil];
+        }),
         YMAction(@"Blocked telemetry requests",
                  @"Tap for this process's live count. Memory only; zero does not prove there is no telemetry.",
                  ^(UIViewController *vc) {

@@ -114,12 +114,50 @@ static bool parseUnchanged(const uint8_t *bytes, size_t length, YMA13TLSClientHe
 }
 
 static void expectValid(const char *host, bool tls13) {
+    static const struct {
+        const char *suffix;
+        const char *right;
+        YMA13TLSHostPolicyKind policy;
+    } fragments[] = {
+        {"googlevideo.com", "video.com", YMA13TLSHostPolicyMedia},
+        {"youtube.com", "tube.com", YMA13TLSHostPolicyLight},
+        {"ytimg.com", "mg.com", YMA13TLSHostPolicyLight},
+        {"youtu.be", "tu.be", YMA13TLSHostPolicyLight},
+        {"ggpht.com", "ht.com", YMA13TLSHostPolicyLight},
+        {"youtubei.googleapis.com", "ubei.googleapis.com", YMA13TLSHostPolicyAPI}
+    };
     Hello hello = makeHello(host, tls13);
     YMA13TLSClientHelloInfo info;
+    YMA13TLSHostMatch match;
     CHECK(parseUnchanged(hello.bytes, hello.length, &info));
     CHECK(info.serverNameOffset == hello.serverNameOffset);
     CHECK(info.serverNameLength == strlen(host));
-    CHECK(info.splitOffset == hello.serverNameOffset + strlen(host) / 2);
+    /* Verify literal suffix fragments, including long and mixed-case hosts. */
+    char lower[256];
+    size_t i;
+    size_t hostLength = strlen(host);
+    size_t suffixOffset = 0;
+    const char *right = NULL;
+    YMA13TLSHostPolicyKind expectedPolicy = YMA13TLSHostPolicyNone;
+    CHECK(hostLength < sizeof(lower));
+    for (i = 0; i <= hostLength; ++i) lower[i] = (char)YMA13TLSASCIILower((uint8_t)host[i]);
+    for (i = 0; i < sizeof(fragments) / sizeof(fragments[0]); ++i) {
+        size_t suffixLength = strlen(fragments[i].suffix);
+        if (hostLength < suffixLength) continue;
+        suffixOffset = hostLength - suffixLength;
+        if (strcmp(lower + suffixOffset, fragments[i].suffix) != 0) continue;
+        if (suffixOffset && lower[suffixOffset - 1] != '.') continue;
+        right = fragments[i].right;
+        expectedPolicy = fragments[i].policy;
+        break;
+    }
+    CHECK(right != NULL);
+    CHECK(info.splitOffset == hello.serverNameOffset + hostLength - strlen(right));
+    CHECK(info.splitOffset > hello.serverNameOffset + suffixOffset);
+    CHECK(strcmp(lower + (info.splitOffset - hello.serverNameOffset), right) == 0);
+    CHECK(YMA13TLSMatchHost((const uint8_t *)host, hostLength, &match));
+    CHECK(match.policy == expectedPolicy);
+    CHECK(hello.serverNameOffset + match.splitOffset == info.splitOffset);
 }
 
 static void expectInvalid(Hello *hello) {
@@ -141,13 +179,21 @@ int main(void) {
     static const char *const valid[] = {
         "googlevideo.com", "r1---sn-123.googlevideo.com", "youtube.com",
         "m.YoUtUbE.CoM", "ytimg.com", "i.ytimg.com", "youtu.be",
-        "a.youtu.be", "ggpht.com", "lh3.ggpht.com"
+        "a.youtu.be", "ggpht.com", "lh3.ggpht.com",
+        "rr1---sn-abcdefghijklmnopqrstuvwxyz.GoogleVideo.Com",
+        "youtubei.googleapis.com", "YouTubeI.GoogleAPIs.Com",
+        "googlevideo.com.youtube.com", "youtube.com.googlevideo.com",
+        "youtubei.googleapis.com.googlevideo.com"
     };
     static const char *const invalid[] = {
         "evilgooglevideo.com", "youtube.com.evil.org", "notyoutube.com",
         ".youtube.com", "a..youtube.com", "-a.youtube.com",
         "a-.youtube.com", "a_.youtube.com", "a.youtube.com.",
-        "youtube.comm", "127.0.0.1", ""
+        "youtube.comm", "127.0.0.1", "", "googleapis.com", "other.googleapis.com",
+        "foo.youtubei.googleapis.com", "notyoutubei.googleapis.com",
+        "youtubei.googleapis.com.evil.org", "youtubei.googleapis.comm",
+        "youtubei.googleapis.com.", "accounts.google.com",
+        "oauth2.googleapis.com", "www.googleapis.com"
     };
     const uint16_t echTypes[] = {0xfe0d, 0xffce, 0xfd00};
     Hello base = makeHello("r1---sn-123.googlevideo.com", true);
@@ -166,6 +212,53 @@ int main(void) {
     CHECK(!YMA13TLSParseClientHello(NULL, 0, &info));
     CHECK(!info.splitOffset && !info.clientHelloEnd);
     CHECK(!YMA13TLSParseClientHello(base.bytes, base.length, NULL));
+    CHECK(YMA13TLSInteriorSplit(15, 0) == 7);
+    CHECK(YMA13TLSInteriorSplit(15, 15) == 7);
+    CHECK(YMA13TLSInteriorSplit(15, (size_t)-1) == 7);
+    CHECK(YMA13TLSInteriorSplit(15, 6) == 6);
+    CHECK(YMA13TLSInteriorSplit(1, 0) == 0);
+    CHECK(YMA13TLSInteriorSplit(0, 0) == 0);
+    CHECK(YMA13TLSHostPolicy((const uint8_t *)"r1.googlevideo.com", 18) == YMA13TLSHostPolicyMedia);
+    CHECK(YMA13TLSHostPolicy((const uint8_t *)"i.ytimg.com", 11) == YMA13TLSHostPolicyLight);
+    CHECK(YMA13TLSHostPolicy((const uint8_t *)"youtubei.googleapis.com", 23) == YMA13TLSHostPolicyAPI);
+    CHECK(YMA13TLSHostPolicy((const uint8_t *)"x.youtubei.googleapis.com", 25) == YMA13TLSHostPolicyNone);
+    CHECK(YMA13TLSHostSplitOffset((const uint8_t *)"youtube.com", 11) == 3);
+    CHECK(YMA13TLSHostSplitOffset((const uint8_t *)"notyoutube.com", 14) == 0);
+    {
+        YMA13TLSHostMatch match = {999, YMA13TLSHostPolicyMedia};
+        CHECK(!YMA13TLSMatchHost((const uint8_t *)"accounts.google.com", 19, &match));
+        CHECK(!match.splitOffset && match.policy == YMA13TLSHostPolicyNone);
+        CHECK(!YMA13TLSMatchHost((const uint8_t *)"youtube.com", 11, NULL));
+        CHECK(!YMA13TLSValidDNSHost(NULL, 11));
+        CHECK(!YMA13TLSValidDNSHost((const uint8_t *)"", 0));
+    }
+    CHECK(YMA13TLSParseClientHelloDetailed(base.bytes, base.length, &info) == YMA13TLSParseOK);
+    CHECK(YMA13TLSParseClientHelloDetailed(NULL, 0, &info) == YMA13TLSParseNotClientHello);
+    CHECK(!info.splitOffset && !info.serverNameOffset);
+    for (i = 1; i < base.length; ++i) {
+        CHECK(YMA13TLSParseClientHelloDetailed(base.bytes, i, &info) == YMA13TLSParsePartial);
+        CHECK(!info.splitOffset && !info.serverNameLength);
+    }
+    hello = base; hello.bytes[0] = 0x17;
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParseNotClientHello);
+    hello = makeHello("accounts.google.com", true);
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParseNotAllowlisted);
+    CHECK(!info.splitOffset && !info.clientHelloEnd);
+    hello = base; addExtension(&hello, 0x1234, NULL, 0); finishHello(&hello);
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParseUnknownExtension);
+    CHECK(!info.splitOffset && !info.serverNameOffset);
+    hello = base; addExtension(&hello, 0xfe0d, NULL, 0); finishHello(&hello);
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParseUnsupported);
+    CHECK(!info.splitOffset && !info.serverNameLength);
+    hello = base; hello.bytes[hello.serverNameOffset] = '-';
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParseUnsupported);
+    CHECK(!info.splitOffset && !info.clientHelloEnd);
+    /* One complete TLS record carrying only a fragment of a larger CH. */
+    hello = base; hello.length = 32; put16(hello.bytes + 3, hello.length - 5);
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParsePartial);
+    CHECK(!info.splitOffset && !info.serverNameLength);
+    hello = base; memcpy(hello.bytes + hello.length, base.bytes, base.length); hello.length *= 2;
+    CHECK(YMA13TLSParseClientHelloDetailed(hello.bytes, hello.length, &info) == YMA13TLSParseUnsupported);
     for (i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
         expectValid(valid[i], false);
         expectValid(valid[i], true);
@@ -181,6 +274,14 @@ int main(void) {
     strcpy(longHost + 64, ".youtube.com");
     hello = makeHello(longHost, true);
     expectInvalid(&hello);
+    /* Maximum legal DNS length: the split stays within google|video.com
+     * despite 238 bytes preceding the suffix. */
+    memset(longHost, 'a', 253);
+    longHost[63] = longHost[127] = longHost[191] = longHost[237] = '.';
+    memcpy(longHost + 238, "googlevideo.com", 15);
+    longHost[253] = 0;
+    expectValid(longHost, false);
+    expectValid(longHost, true);
     memset(longHost, 'a', 254); longHost[254] = 0;
     CHECK(!YMA13TLSHostIsAllowed((const uint8_t *)longHost, 254));
 

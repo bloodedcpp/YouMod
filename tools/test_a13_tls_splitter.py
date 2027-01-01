@@ -9,9 +9,10 @@ All generated files live in a temporary directory.
 import argparse
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
+
+from test_a13_main_rebinder import find_compiler
 
 
 PLATFORM = r'''
@@ -24,6 +25,9 @@ PLATFORM = r'''
 #include <stdatomic.h>
 #include <errno.h>
 #include <limits.h>
+#ifndef SSIZE_MAX
+#define SSIZE_MAX INTPTR_MAX
+#endif
 #ifdef _WIN32
 typedef intptr_t ssize_t;
 #else
@@ -33,6 +37,7 @@ typedef unsigned int socklen_t;
 typedef uintptr_t vm_size_t;
 typedef uintptr_t vm_address_t;
 typedef int os_unfair_lock;
+#define OS_UNFAIR_LOCK_INIT 0
 #define KERN_SUCCESS 0
 #define SOL_SOCKET 0xffff
 #define SO_TYPE 0x1008
@@ -42,6 +47,7 @@ typedef int os_unfair_lock;
 #define AF_INET6 30
 #define IPPROTO_TCP 6
 #define TCP_CONNECTION_INFO 0x106
+#define TCP_NODELAY 1
 #define TCPS_ESTABLISHED 4
 #define MSG_DONTWAIT 0x80
 #define MSG_NOSIGNAL 0x80000
@@ -55,14 +61,19 @@ struct msghdr { void *msg_name; socklen_t msg_namelen; struct iovec *msg_iov; in
 struct tcp_connection_info { uint8_t tcpi_state; uint32_t tcpi_snd_sbbytes; uint64_t tcpi_txbytes; uint64_t unused_tail; };
 static struct tcp_connection_info fakeInfo;
 static int fakeType, fakeFamily, fakePort, fakeProbeError;
+static int fakeNoDelay, fakeNoDelayGetError, fakeNoDelaySetError;
+static socklen_t fakeNoDelayLength = sizeof(int);
+static unsigned noDelayGets, noDelaySets;
 static socklen_t fakeInfoLength, fakePeerLength, fakeTypeLength;
 static unsigned probes, copies, locksTaken, locksReleased;
+static size_t maximumCopyLength;
 static bool fakeBusy, fakeCopyFailure, fakeQueueAccepted;
 static const void *fakeFaultAddress;
 static uint16_t htons(uint16_t value) { return (uint16_t)((value << 8) | (value >> 8)); }
 static unsigned mach_task_self(void) { return 0; }
 static int vm_read_overwrite(unsigned task, vm_address_t source, vm_size_t length, vm_address_t destination, vm_size_t *copied) {
     (void)task; ++copies; errno = ENOTTY;
+    if (length > maximumCopyLength) maximumCopyLength = length;
     if (fakeCopyFailure || (fakeFaultAddress && source == (uintptr_t)fakeFaultAddress)) { *copied = 0; return 1; }
     memcpy((void *)(uintptr_t)destination, (const void *)(uintptr_t)source, (size_t)length);
     *copied = length; return KERN_SUCCESS;
@@ -76,9 +87,20 @@ static void os_unfair_lock_unlock(os_unfair_lock *lock) {
 }
 static int getsockopt(int fd, int level, int option, void *value, socklen_t *length) {
     (void)fd; ++probes; errno = ENOTTY; if (fakeProbeError) return -1;
+    if (level == IPPROTO_TCP && option == TCP_NODELAY) {
+        ++noDelayGets;
+        if (fakeNoDelayGetError) { errno = fakeNoDelayGetError; return -1; }
+        memcpy(value, &fakeNoDelay, sizeof(fakeNoDelay)); *length = fakeNoDelayLength; return 0;
+    }
     if (level == SOL_SOCKET && option == SO_TYPE) { memcpy(value, &fakeType, sizeof(fakeType)); *length = fakeTypeLength; return 0; }
     if (level == IPPROTO_TCP && option == TCP_CONNECTION_INFO) { memcpy(value, &fakeInfo, sizeof(fakeInfo)); *length = fakeInfoLength; return 0; }
     abort();
+}
+static int setsockopt(int fd, int level, int option, const void *value, socklen_t length) {
+    (void)fd; ++noDelaySets; errno = ENOTTY;
+    if (level != IPPROTO_TCP || option != TCP_NODELAY || length != sizeof(int)) abort();
+    if (fakeNoDelaySetError) { errno = fakeNoDelaySetError; return -1; }
+    memcpy(&fakeNoDelay, value, sizeof(fakeNoDelay)); return 0;
 }
 static int getpeername(int fd, struct sockaddr *peer, socklen_t *length) {
     (void)fd; ++probes; errno = ENOTTY; if (fakeProbeError) return -1;
@@ -88,6 +110,30 @@ static int getpeername(int fd, struct sockaddr *peer, socklen_t *length) {
     if (fakePeerLength) *length = fakePeerLength;
     return 0;
 }
+'''
+
+TCP_MODE_PLATFORM = r'''
+/* Record-mode helpers are linked into the same wrapper source, but these
+ * regression tests explicitly select TCP mode. An unavailable descriptor
+ * guard must not change that mode's existing short-write contracts. Keep
+ * these stubs separate from PLATFORM, shared by the record-mode test suite. */
+#define F_GETFL 3
+#define O_NONBLOCK 4
+#define EV_DISABLE 8
+static int fcntl(int fd, int command, ...) {
+    (void)fd; (void)command; errno = EBADF; return -1;
+}
+static void os_unfair_lock_lock(os_unfair_lock *lock) {
+    if (*lock) abort();
+    *lock = 1; ++locksTaken;
+}
+static bool YMA13TLSFDGuardInitialize(void) { return false; }
+static bool YMA13TLSFDGuardRegister(int fd) { (void)fd; return false; }
+static bool YMA13TLSFDGuardValidate(int fd) { (void)fd; return false; }
+static int YMA13TLSFDGuardChange(int fd, uint16_t flags) {
+    (void)fd; (void)flags; return EIO;
+}
+static bool YMA13TLSFDGuardRelease(int fd) { (void)fd; return false; }
 '''
 
 HARNESS = r'''
@@ -155,11 +201,14 @@ static void reset(void) {
     memset(&fakeInfo, 0, sizeof(fakeInfo)); fakeInfo.tcpi_state = TCPS_ESTABLISHED;
     fakeType = SOCK_STREAM; fakeFamily = AF_INET; fakePort = 443; fakeProbeError = 0;
     fakeTypeLength = sizeof(fakeType); fakePeerLength = 0; fakeInfoLength = sizeof(fakeInfo);
+    fakeNoDelay = fakeNoDelayGetError = fakeNoDelaySetError = 0;
+    fakeNoDelayLength = sizeof(fakeNoDelay); noDelayGets = noDelaySets = 0;
     fakeBusy = false; fakeCopyFailure = false; fakeQueueAccepted = false; fakeFaultAddress = NULL;
     probes = copies = realCalls = 0; realCount = realFlags = realKind = -1;
     realResult = -2; realErrno = 117; capturePayload = true; realPointer = realAddress = NULL;
     memset(captured, 0, sizeof(captured));
-    atomic_store(&ymA13TCPSplitReady, true); errno = EDOM;
+    for (size_t i = 0; i < YMA13TLSCounterCount; ++i) atomic_store(&ymA13TLSCounters[i], 0);
+    atomic_store(&ymA13TCPSplitReady, true); atomic_store(&ymA13TLSMode, 1); errno = EDOM;
 }
 static void oneCall(ssize_t result, ssize_t expected, size_t requested) {
     CHECK(result == expected); CHECK(realCalls == 1); CHECK(realLength == requested);
@@ -184,7 +233,9 @@ static ssize_t ordinaryCall(int kind, Hello *hello) {
 }
 int main(void) {
     Hello hello = makeHello("r1---sn-123.googlevideo.com", true), before = hello;
-    size_t split = hello.serverNameOffset + strlen("r1---sn-123.googlevideo.com") / 2;
+    YMA13TLSClientHelloInfo parsed;
+    CHECK(YMA13TLSParseClientHello(hello.bytes, hello.length, &parsed));
+    size_t split = parsed.splitOffset;
     struct iovec iov[5], saved[5];
     struct msghdr message = {0}, savedMessage;
     struct sockaddr address = {0};
@@ -196,6 +247,10 @@ int main(void) {
     CHECK(realKind == REAL_SEND && realFD == 7 && realPointer == hello.bytes);
     CHECK(realFlags == (MSG_DONTWAIT | MSG_NOSIGNAL)); CHECK(memcmp(captured, hello.bytes, split) == 0);
     CHECK(memcmp(&hello, &before, sizeof(hello)) == 0);
+    CHECK(noDelayGets == 1 && noDelaySets == 1 && fakeNoDelay == 1);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountProcessed]) == 1);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountTCP]) == 1);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountRecord]) == 0);
     reset(); oneCall(YMA13TLSWrite(7, hello.bytes, hello.length), (ssize_t)split, split); CHECK(realKind == REAL_WRITE);
     reset(); oneCall(YMA13TLSSendto(7, hello.bytes, hello.length, MSG_DONTWAIT, NULL, 0), (ssize_t)split, split);
     CHECK(realKind == REAL_SENDTO && realFlags == MSG_DONTWAIT && !realAddress && !realAddressLength);
@@ -225,6 +280,9 @@ int main(void) {
                 reset(); realResult = -1; realErrno = errors[i];
                 oneCall(ordinaryCall(kind, &hello), -1, split); CHECK(realKind == kind);
                 CHECK(!fakeInfo.tcpi_txbytes && !fakeInfo.tcpi_snd_sbbytes);
+                CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountProcessed]) == 0);
+                CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountSendErrors]) ==
+                      (uint64_t)(errors[i] != EAGAIN && errors[i] != EINTR));
                 realCalls = 0; realResult = -2; errno = EDOM;
                 oneCall(ordinaryCall(kind, &hello), (ssize_t)split, split);
             }
@@ -292,6 +350,59 @@ int main(void) {
     reset(); hello = makeHello("accounts.google.com", true); expectUnchanged(&hello); CHECK(!probes);
     reset(); hello = before; hello.bytes[0] = 0x17; expectUnchanged(&hello); CHECK(!probes);
     reset(); hello = before; --hello.length; expectUnchanged(&hello); CHECK(!probes);
+
+    /* NODELAY is enabled only after an eligible non-API ClientHello. A failed
+     * read/set cannot turn a bypass into a transformed write or leak errno. */
+    for (int kind = REAL_SEND; kind <= REAL_SENDMSG; ++kind) {
+        hello = before;
+        reset(); fakeNoDelay = 1;
+        oneCall(ordinaryCall(kind, &hello), (ssize_t)split, split);
+        CHECK(noDelayGets == 1 && noDelaySets == 0 && fakeNoDelay == 1);
+        reset(); fakeNoDelayGetError = ENOPROTOOPT;
+        oneCall(ordinaryCall(kind, &hello), (ssize_t)hello.length, hello.length);
+        CHECK(noDelayGets == 1 && noDelaySets == 0);
+        CHECK(memcmp(captured, hello.bytes, hello.length) == 0);
+        CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountNoDelayFailed]) == 1);
+        reset(); fakeNoDelaySetError = EACCES;
+        oneCall(ordinaryCall(kind, &hello), (ssize_t)hello.length, hello.length);
+        CHECK(noDelayGets == 1 && noDelaySets == 1 && fakeNoDelay == 0);
+        CHECK(memcmp(captured, hello.bytes, hello.length) == 0);
+        CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountNoDelayFailed]) == 1);
+        reset(); fakeNoDelayLength = 1;
+        oneCall(ordinaryCall(kind, &hello), (ssize_t)hello.length, hello.length);
+        CHECK(noDelayGets == 1 && noDelaySets == 0);
+        reset(); atomic_store(&ymA13TLSMode, YMA13TLSModeOff);
+        oneCall(ordinaryCall(kind, &hello), (ssize_t)hello.length, hello.length);
+        CHECK(noDelayGets == 0 && noDelaySets == 0);
+    }
+    /* The exact API hostname uses the light policy: a short write without any
+     * socket-option mutation. Its subdomains and unrelated Google APIs bypass. */
+    hello = makeHello("youtubei.googleapis.com", true);
+    CHECK(YMA13TLSParseClientHello(hello.bytes, hello.length, &parsed));
+    for (int kind = REAL_SEND; kind <= REAL_SENDMSG; ++kind) {
+        reset();
+        oneCall(ordinaryCall(kind, &hello), (ssize_t)parsed.splitOffset, parsed.splitOffset);
+        CHECK(noDelayGets == 0 && noDelaySets == 0);
+    }
+    reset(); hello = makeHello("x.youtubei.googleapis.com", true); expectUnchanged(&hello);
+    CHECK(noDelayGets == 0 && noDelaySets == 0);
+    reset(); hello = makeHello("other.googleapis.com", true); expectUnchanged(&hello);
+    CHECK(noDelayGets == 0 && noDelaySets == 0);
+
+    /* Status counters describe ClientHello decisions, rather than counting
+     * every established TLS application-data write as a skipped hello. */
+    reset(); hello = before; addExtension(&hello, 0x1234, NULL, 0); finishHello(&hello);
+    expectUnchanged(&hello);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountUnknownExtension]) == 1);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountProcessed]) == 0);
+    reset(); hello = before; --hello.length; expectUnchanged(&hello);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountPartial]) == 1);
+    reset(); hello = makeHello("accounts.google.com", true); expectUnchanged(&hello);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountNotAllowlisted]) == 1);
+    reset(); hello = before; fakeInfo.tcpi_txbytes = 1; expectUnchanged(&hello);
+    CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountNonFresh]) == 1);
+    reset(); hello = before; hello.bytes[0] = 0x17; expectUnchanged(&hello);
+    for (size_t i = 0; i < YMA13TLSCounterCount; ++i) CHECK(atomic_load(&ymA13TLSCounters[i]) == 0);
     printf("TLS splitter syscall contracts: %lu checks passed (platform stubs only)\n", checks - startChecks);
     return 0;
 }
@@ -302,17 +413,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cc', help='C compiler executable (clang, gcc, cc, or zig)')
     args = parser.parse_args()
-    compiler = args.cc or next((shutil.which(name) for name in ('clang', 'cc', 'gcc', 'zig') if shutil.which(name)), None)
-    if not compiler:
-        parser.error('No C compiler found; pass --cc /path/to/clang or --cc /path/to/zig')
+    compiler = find_compiler(args.cc)
     root = Path(__file__).resolve().parent.parent
     source = (root / 'Files/A13TLSSplitter.x').read_text(encoding='utf-8')
     start = source.index('// One legal short stream write')
     end = source.index('%group YMA13EnvoyQUICOff', start)
     wrappers = source[start:end]
     fixture = (root / 'tools/test_a13_tls_client_hello.c').as_posix()
-    header = (root / 'Files/Headers/YMA13TLSClientHello.h').as_posix()
-    translation_unit = PLATFORM + '\n#include "' + header + '"\n' + wrappers + '\n#define main parser_fixture_main\n#include "' + fixture + '"\n#undef main\n' + HARNESS
+    header = (root / 'Files/Headers/YMA13TLSRecordPlan.h').as_posix()
+    diagnostics = (root / 'Files/Headers/YMA13TLSDiagnostics.h').as_posix()
+    translation_unit = '#define _CRT_SECURE_NO_WARNINGS 1\n' + PLATFORM + TCP_MODE_PLATFORM
+    translation_unit += '\n#include "' + diagnostics + '"\n#include "' + header + '"\n'
+    translation_unit += wrappers + '\n#define main parser_fixture_main\n#include "' + fixture + '"\n#undef main\n' + HARNESS
     command = [compiler] + (['cc'] if Path(compiler).stem.lower() == 'zig' else [])
     with tempfile.TemporaryDirectory(prefix='youmod-tls-contract-') as directory:
         directory = Path(directory)

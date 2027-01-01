@@ -22,6 +22,22 @@ typedef struct {
     size_t serverNameLength;
 } YMA13TLSClientHelloInfo;
 
+typedef enum {
+    YMA13TLSHostPolicyNone = 0,
+    YMA13TLSHostPolicyMedia,
+    YMA13TLSHostPolicyLight,
+    YMA13TLSHostPolicyAPI
+} YMA13TLSHostPolicyKind;
+
+typedef enum {
+    YMA13TLSParseOK = 0,
+    YMA13TLSParseNotClientHello,
+    YMA13TLSParsePartial,
+    YMA13TLSParseNotAllowlisted,
+    YMA13TLSParseUnknownExtension,
+    YMA13TLSParseUnsupported
+} YMA13TLSParseResult;
+
 static inline uint16_t YMA13TLSReadU16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
@@ -35,14 +51,21 @@ static inline bool YMA13TLSIsDNSAlnum(uint8_t c) {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
-static inline bool YMA13TLSHostIsAllowed(const uint8_t *host, size_t length) {
-    static const char *const suffixes[] = {
-        "googlevideo.com", "youtube.com", "ytimg.com", "youtu.be", "ggpht.com"
-    };
-    static const uint8_t suffixLengths[] = {15, 11, 9, 8, 9};
+/* The returned boundary is strictly inside the suffix, even for long CDN names. */
+static inline size_t YMA13TLSInteriorSplit(size_t suffixLength, size_t preferred) {
+    if (suffixLength < 2) return 0;
+    return preferred > 0 && preferred < suffixLength ? preferred : suffixLength / 2;
+}
+
+typedef struct {
+    /* Byte offset within the hostname, rather than the enclosing record. */
+    size_t splitOffset;
+    YMA13TLSHostPolicyKind policy;
+} YMA13TLSHostMatch;
+
+static inline bool YMA13TLSValidDNSHost(const uint8_t *host, size_t length) {
     size_t labelLength = 0;
     size_t i;
-
     if (!host || !length || length > 253) return false;
     for (i = 0; i < length; ++i) {
         uint8_t c = host[i];
@@ -55,22 +78,68 @@ static inline bool YMA13TLSHostIsAllowed(const uint8_t *host, size_t length) {
             if (++labelLength > 63) return false;
         }
     }
-    if (!labelLength || !YMA13TLSIsDNSAlnum(host[length - 1])) return false;
+    return labelLength && YMA13TLSIsDNSAlnum(host[length - 1]);
+}
+
+static inline bool YMA13TLSMatchHost(const uint8_t *host, size_t length,
+                                    YMA13TLSHostMatch *match) {
+    static const struct {
+        const char *suffix;
+        uint8_t length, split;
+        bool subdomains;
+        YMA13TLSHostPolicyKind policy;
+    } suffixes[] = {
+        {"googlevideo.com", 15, 6, true, YMA13TLSHostPolicyMedia},
+        {"youtube.com", 11, 3, true, YMA13TLSHostPolicyLight},
+        {"ytimg.com", 9, 3, true, YMA13TLSHostPolicyLight},
+        {"youtu.be", 8, 3, true, YMA13TLSHostPolicyLight},
+        {"ggpht.com", 9, 3, true, YMA13TLSHostPolicyLight},
+        /* API is a distinct diagnostic class using the light transport path.
+         * Exact host only: neither *.googleapis.com nor subdomains here. */
+        {"youtubei.googleapis.com", 23, 4, false, YMA13TLSHostPolicyAPI}
+    };
+    size_t i;
+
+    if (!match) return false;
+    match->splitOffset = 0;
+    match->policy = YMA13TLSHostPolicyNone;
+    if (!YMA13TLSValidDNSHost(host, length)) return false;
 
     /* Match an apex or subdomain, with a label boundary before the suffix. */
-    for (i = 0; i < sizeof(suffixLengths) / sizeof(suffixLengths[0]); ++i) {
-        size_t suffixLength = suffixLengths[i];
+    for (i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        size_t suffixLength = suffixes[i].length;
         size_t offset;
         size_t j;
         if (length < suffixLength) continue;
         offset = length - suffixLength;
+        if (offset && !suffixes[i].subdomains) continue;
         if (offset && host[offset - 1] != '.') continue;
         for (j = 0; j < suffixLength; ++j) {
-            if (YMA13TLSASCIILower(host[offset + j]) != (uint8_t)suffixes[i][j]) break;
+            if (YMA13TLSASCIILower(host[offset + j]) != (uint8_t)suffixes[i].suffix[j]) break;
         }
-        if (j == suffixLength) return true;
+        if (j == suffixLength) {
+            size_t inside = YMA13TLSInteriorSplit(suffixLength, suffixes[i].split);
+            if (!inside || inside >= suffixLength) return false;
+            match->splitOffset = offset + inside;
+            match->policy = suffixes[i].policy;
+            return true;
+        }
     }
     return false;
+}
+
+static inline YMA13TLSHostPolicyKind YMA13TLSHostPolicy(const uint8_t *host, size_t length) {
+    YMA13TLSHostMatch match;
+    return YMA13TLSMatchHost(host, length, &match) ? match.policy : YMA13TLSHostPolicyNone;
+}
+
+static inline size_t YMA13TLSHostSplitOffset(const uint8_t *host, size_t length) {
+    YMA13TLSHostMatch match;
+    return YMA13TLSMatchHost(host, length, &match) ? match.splitOffset : 0;
+}
+
+static inline bool YMA13TLSHostIsAllowed(const uint8_t *host, size_t length) {
+    return YMA13TLSHostPolicy(host, length) != YMA13TLSHostPolicyNone;
 }
 
 static inline bool YMA13TLSValidU16Vector(const uint8_t *p, size_t length) {
@@ -186,7 +255,7 @@ static inline bool YMA13TLSValidPSK(const uint8_t *p, size_t length) {
     return identityCount && binderCount == identityCount;
 }
 
-static inline bool YMA13TLSParseClientHello(const void *bytes, size_t length,
+static inline YMA13TLSParseResult YMA13TLSParseClientHelloDetailed(const void *bytes, size_t length,
                                           YMA13TLSClientHelloInfo *out) {
     const uint8_t *data = (const uint8_t *)bytes;
     YMA13TLSClientHelloInfo empty = {0, 0, 0, 0};
@@ -208,131 +277,148 @@ static inline bool YMA13TLSParseClientHello(const void *bytes, size_t length,
     bool hasPSKModes = false;
     bool hasEarlyData = false;
 
-    if (!out) return false;
+    if (!out) return YMA13TLSParseUnsupported;
     *out = empty;
-    if (!data || length < 9 || data[0] != 0x16 || data[1] != 0x03 ||
-        data[2] < 0x01 || data[2] > 0x03) return false;
+    if (!data || !length || data[0] != 0x16) return YMA13TLSParseNotClientHello;
+    if (length < 2) return YMA13TLSParsePartial;
+    if (data[1] != 0x03) return YMA13TLSParseNotClientHello;
+    if (length < 3) return YMA13TLSParsePartial;
+    if (data[2] < 0x01 || data[2] > 0x03) return YMA13TLSParseUnsupported;
+    if (length < 6) return YMA13TLSParsePartial;
+    if (data[5] != 0x01) return YMA13TLSParseNotClientHello;
     recordLength = YMA13TLSReadU16(data + 3);
-    if (recordLength < 4 || recordLength > 16384 || length != recordLength + 5) return false;
-    if (data[5] != 0x01) return false;
+    if (recordLength < 4 || recordLength > 16384) return YMA13TLSParseUnsupported;
+    if (length < recordLength + 5) return YMA13TLSParsePartial;
+    if (length != recordLength + 5) return YMA13TLSParseUnsupported;
+    if (length < 9) return YMA13TLSParsePartial;
     handshakeLength = ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 8) | data[8];
-    if (handshakeLength != recordLength - 4 || handshakeLength < 41) return false;
+    if (handshakeLength > recordLength - 4) return YMA13TLSParsePartial;
+    if (handshakeLength != recordLength - 4 || handshakeLength < 41) return YMA13TLSParseUnsupported;
 
     /* TLS 1.2, or the mandated legacy_version of a TLS 1.3 ClientHello. */
-    if (data[9] != 0x03 || data[10] != 0x03) return false;
+    if (data[9] != 0x03 || data[10] != 0x03) return YMA13TLSParseUnsupported;
     cursor = 9 + 2 + 32;
-    if (cursor >= length) return false;
+    if (cursor >= length) return YMA13TLSParseUnsupported;
     vectorLength = data[cursor++];
-    if (vectorLength > 32 || vectorLength > length - cursor) return false;
+    if (vectorLength > 32 || vectorLength > length - cursor) return YMA13TLSParseUnsupported;
     cursor += vectorLength;
-    if (length - cursor < 2) return false;
+    if (length - cursor < 2) return YMA13TLSParseUnsupported;
     vectorLength = YMA13TLSReadU16(data + cursor);
     cursor += 2;
-    if (vectorLength < 2 || (vectorLength & 1U) || vectorLength > length - cursor) return false;
+    if (vectorLength < 2 || (vectorLength & 1U) || vectorLength > length - cursor) return YMA13TLSParseUnsupported;
     cursor += vectorLength;
-    if (length - cursor < 2 || data[cursor] != 1 || data[cursor + 1] != 0) return false;
+    if (length - cursor < 2 || data[cursor] != 1 || data[cursor + 1] != 0) return YMA13TLSParseUnsupported;
     cursor += 2;
-    if (length - cursor < 2) return false;
+    if (length - cursor < 2) return YMA13TLSParseUnsupported;
     vectorLength = YMA13TLSReadU16(data + cursor);
     cursor += 2;
-    if (!vectorLength || vectorLength != length - cursor) return false;
+    if (!vectorLength || vectorLength != length - cursor) return YMA13TLSParseUnsupported;
 
     while (cursor < length) {
         uint16_t type;
         size_t extensionLength;
         const uint8_t *extension;
         size_t i;
-        if (length - cursor < 4 || extensionCount == 128) return false;
+        if (length - cursor < 4 || extensionCount == 128) return YMA13TLSParseUnsupported;
         type = YMA13TLSReadU16(data + cursor);
         extensionLength = YMA13TLSReadU16(data + cursor + 2);
         cursor += 4;
-        if (extensionLength > length - cursor) return false;
+        if (extensionLength > length - cursor) return YMA13TLSParseUnsupported;
         for (i = 0; i < extensionCount; ++i) {
-            if (extensionTypes[i] == type) return false;
+            if (extensionTypes[i] == type) return YMA13TLSParseUnsupported;
         }
         extensionTypes[extensionCount++] = type;
         extension = data + cursor;
 
         /* ECH, historical ESNI, and ech_outer_extensions are opaque here. */
-        if (type == 0xfe0dU || type == 0xffceU || type == 0xfd00U) return false;
+        if (type == 0xfe0dU || type == 0xffceU || type == 0xfd00U) return YMA13TLSParseUnsupported;
         if (type == 0) {
             /* Exactly one host_name entry; unknown/duplicate name forms bypass. */
             if (extensionLength < 6 || YMA13TLSReadU16(extension) != extensionLength - 2 ||
-                extension[2] != 0) return false;
+                extension[2] != 0) return YMA13TLSParseUnsupported;
             nameLength = YMA13TLSReadU16(extension + 3);
-            if (nameLength != extensionLength - 5 ||
-                !YMA13TLSHostIsAllowed(extension + 5, nameLength)) return false;
+            if (nameLength != extensionLength - 5) return YMA13TLSParseUnsupported;
+            if (!YMA13TLSValidDNSHost(extension + 5, nameLength)) return YMA13TLSParseUnsupported;
+            if (!YMA13TLSHostIsAllowed(extension + 5, nameLength)) return YMA13TLSParseNotAllowlisted;
             nameOffset = cursor + 5;
         } else if (type == 5) {
-            if (!YMA13TLSValidStatusRequest(extension, extensionLength)) return false;
+            if (!YMA13TLSValidStatusRequest(extension, extensionLength)) return YMA13TLSParseUnsupported;
         } else if (type == 10 || type == 13 || type == 34 || type == 50) {
-            if (!YMA13TLSValidU16Vector(extension, extensionLength)) return false;
+            if (!YMA13TLSValidU16Vector(extension, extensionLength)) return YMA13TLSParseUnsupported;
             if (type == 10) { groups = extension; groupsLength = extensionLength; }
         } else if (type == 11) {
-            if (extensionLength < 2 || extension[0] != extensionLength - 1) return false;
+            if (extensionLength < 2 || extension[0] != extensionLength - 1) return YMA13TLSParseUnsupported;
         } else if (type == 16 || type == 17513 || type == 17613) {
-            if (!YMA13TLSValidALPN(extension, extensionLength)) return false;
+            if (!YMA13TLSValidALPN(extension, extensionLength)) return YMA13TLSParseUnsupported;
         } else if (type == 21) {
-            for (i = 0; i < extensionLength; ++i) if (extension[i]) return false;
+            for (i = 0; i < extensionLength; ++i) if (extension[i]) return YMA13TLSParseUnsupported;
         } else if (type == 18 || type == 22 || type == 23 || type == 42 || type == 49) {
-            if (extensionLength != 0) return false;
+            if (extensionLength != 0) return YMA13TLSParseUnsupported;
             if (type == 42) { hasEarlyData = true; hasTLS13Extensions = true; }
         } else if (type == 27) {
             if (extensionLength < 3 || extension[0] != extensionLength - 1 ||
-                ((extensionLength - 1) & 1U)) return false;
+                ((extensionLength - 1) & 1U)) return YMA13TLSParseUnsupported;
         } else if (type == 28) {
             if (extensionLength != 2 || YMA13TLSReadU16(extension) < 64 ||
-                YMA13TLSReadU16(extension) > 16385) return false;
+                YMA13TLSReadU16(extension) > 16385) return YMA13TLSParseUnsupported;
         } else if (type == 35) {
             /* Session tickets are deliberately opaque, including empty offers. */
         } else if (type == 41) {
-            if (cursor + extensionLength != length || !YMA13TLSValidPSK(extension, extensionLength)) return false;
+            if (cursor + extensionLength != length || !YMA13TLSValidPSK(extension, extensionLength)) return YMA13TLSParseUnsupported;
             hasPSK = true; hasTLS13Extensions = true;
         } else if (type == 43) {
-            if (!YMA13TLSValidVersions(extension, extensionLength)) return false;
+            if (!YMA13TLSValidVersions(extension, extensionLength)) return YMA13TLSParseUnsupported;
             for (i = 1; i < extensionLength; i += 2) {
                 if (YMA13TLSReadU16(extension + i) == 0x0304) offersTLS13 = true;
             }
         } else if (type == 44) {
-            if (extensionLength < 3 || YMA13TLSReadU16(extension) != extensionLength - 2) return false;
+            if (extensionLength < 3 || YMA13TLSReadU16(extension) != extensionLength - 2) return YMA13TLSParseUnsupported;
             hasTLS13Extensions = true;
         } else if (type == 45) {
-            if (extensionLength < 2 || extension[0] != extensionLength - 1) return false;
-            for (i = 1; i < extensionLength; ++i) if (extension[i] > 1) return false;
+            if (extensionLength < 2 || extension[0] != extensionLength - 1) return YMA13TLSParseUnsupported;
+            for (i = 1; i < extensionLength; ++i) if (extension[i] > 1) return YMA13TLSParseUnsupported;
             hasPSKModes = true; hasTLS13Extensions = true;
         } else if (type == 47) {
-            if (!YMA13TLSValidAuthorities(extension, extensionLength)) return false;
+            if (!YMA13TLSValidAuthorities(extension, extensionLength)) return YMA13TLSParseUnsupported;
         } else if (type == 51) {
-            if (!YMA13TLSValidKeyShares(extension, extensionLength)) return false;
+            if (!YMA13TLSValidKeyShares(extension, extensionLength)) return YMA13TLSParseUnsupported;
             keyShares = extension; keySharesLength = extensionLength; hasTLS13Extensions = true;
         } else if (type == 0xff01U) {
-            if (extensionLength < 1 || extension[0] != extensionLength - 1) return false;
+            if (extensionLength < 1 || extension[0] != extensionLength - 1) return YMA13TLSParseUnsupported;
         } else if ((type >> 8) != (type & 0xffU) || (type & 0x0f0fU) != 0x0a0aU) {
-            return false;
+            return YMA13TLSParseUnknownExtension;
         }
         cursor += extensionLength;
     }
-    if (!nameOffset || !nameLength) return false;
+    if (!nameOffset || !nameLength) return YMA13TLSParseUnsupported;
     if ((hasTLS13Extensions && !offersTLS13) || (hasPSK && !hasPSKModes) ||
-        (hasEarlyData && !hasPSK)) return false;
+        (hasEarlyData && !hasPSK)) return YMA13TLSParseUnsupported;
     if (keyShares) {
         size_t shareCursor = 2;
-        if (!groups) return false;
+        if (!groups) return YMA13TLSParseUnsupported;
         while (shareCursor < keySharesLength) {
             size_t groupCursor;
             uint16_t group = YMA13TLSReadU16(keyShares + shareCursor);
             for (groupCursor = 2; groupCursor < groupsLength; groupCursor += 2) {
                 if (YMA13TLSReadU16(groups + groupCursor) == group) break;
             }
-            if (groupCursor == groupsLength) return false;
+            if (groupCursor == groupsLength) return YMA13TLSParseUnsupported;
             shareCursor += 4 + YMA13TLSReadU16(keyShares + shareCursor + 2);
         }
     }
-    out->splitOffset = nameOffset + nameLength / 2;
+    size_t hostSplit = YMA13TLSHostSplitOffset(data + nameOffset, nameLength);
+    if (!hostSplit || hostSplit >= nameLength) return YMA13TLSParseUnsupported;
+    out->splitOffset = nameOffset + hostSplit;
     out->clientHelloEnd = length;
     out->serverNameOffset = nameOffset;
     out->serverNameLength = nameLength;
-    return true;
+    return YMA13TLSParseOK;
+}
+
+/* Preserve the original bool API for callers that only need eligibility. */
+static inline bool YMA13TLSParseClientHello(const void *bytes, size_t length,
+                                          YMA13TLSClientHelloInfo *out) {
+    return YMA13TLSParseClientHelloDetailed(bytes, length, out) == YMA13TLSParseOK;
 }
 
 #endif /* YM_A13_TLS_CLIENT_HELLO_H */
