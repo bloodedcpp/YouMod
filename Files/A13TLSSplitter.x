@@ -4,6 +4,9 @@
 #import "Headers/YMA13TLSRecordPlan.h"
 #import "Headers/YMA13TLSFDGuard.h"
 #import "Headers/YMA13TLSDiagnostics.h"
+#import "Headers/YMDPILabPreferences.h"
+#import "Headers/YMDPILabLoopback.h"
+#import "Headers/YMDPILabQUIC.h"
 #import <errno.h>
 #import <limits.h>
 #import <netinet/in.h>
@@ -19,7 +22,8 @@ typedef enum {
     YMA13TLSInstallPending, YMA13TLSInstallOff, YMA13TLSInstallOK,
     YMA13TLSInstallVersion, YMA13TLSInstallStatistics, YMA13TLSInstallSymbols,
     YMA13TLSInstallGuard, YMA13TLSInstallRebinder, YMA13TLSInstallMethods,
-    YMA13TLSInstallUnchanged, YMA13TLSInstallClass, YMA13TLSInstallSelector, YMA13TLSInstallABI
+    YMA13TLSInstallUnchanged, YMA13TLSInstallClass, YMA13TLSInstallSelector, YMA13TLSInstallABI,
+    YMA13TLSInstallEngine
 } YMA13TLSInstallState;
 static _Atomic(int) ymA13TLSRebinderState = YMA13TLSInstallPending;
 static _Atomic(int) ymA13TLSQUICState = YMA13TLSInstallPending;
@@ -30,6 +34,15 @@ static _Atomic(int) ymA13TLSCompletionState = YMA13TLSInstallPending;
 static _Atomic(int) ymA13TLSRebinderResult = -1;
 static _Atomic(int) ymA13TLSStatisticsErrno;
 static _Atomic(uint64_t) ymA13TLSQUICGetterCalls[2];
+static YMDPILabConfig ymDPILabLaunchConfig;
+static _Atomic(int) ymDPILabTransportState;
+static _Atomic(int) ymDPILabTransportResult = -1;
+static _Atomic(int) ymDPILabLoopHookState = YMA13TLSInstallOff;
+static _Atomic(int) ymDPILabUDPHookState = YMA13TLSInstallOff;
+
+void YMDPILabResetLearnedStrategies(void) {
+    YMDPILabResetLearned();
+}
 
 // One legal short stream write in TCP mode; record mode tracks header expansion.
 // The caller retains ownership of every unsent byte and its normal retry loop.
@@ -47,6 +60,54 @@ static ssize_t (*ymA13RealWritev)(int, const struct iovec *, int);
 static int (*ymA13RealCloseNoCancel)(int);
 
 static _Atomic(uint64_t) ymA13TLSCounters[YMA13TLSCounterCount];
+
+// Bounded diagnostics only: retain SNI, never the ClientHello or application data.
+// The lock covers four small copies at most, never a syscall or string formatting.
+enum { YMA13TLSHelloHistoryCount = 4 };
+typedef struct {
+    char hostname[254];
+    size_t splitInName;
+    ssize_t firstResult;
+    int firstErrno, callKind, mode;
+} YMA13TLSHelloObservation;
+static YMA13TLSHelloObservation ymA13TLSHelloHistory[YMA13TLSHelloHistoryCount];
+static size_t ymA13TLSHelloHistoryNext, ymA13TLSHelloHistorySize;
+static os_unfair_lock ymA13TLSHelloHistoryLock = OS_UNFAIR_LOCK_INIT;
+
+static void YMA13TLSHelloPrepare(YMA13TLSHelloObservation *observation, const uint8_t *bytes,
+                                 const YMA13TLSClientHelloInfo *hello, int mode) {
+    *observation = (YMA13TLSHelloObservation){0};
+    // The parser has already validated DNS length, ASCII and an interior split.
+    memcpy(observation->hostname, bytes + hello->serverNameOffset, hello->serverNameLength);
+    observation->splitInName = hello->splitOffset - hello->serverNameOffset;
+    observation->mode = mode;
+}
+
+static void YMA13TLSHelloRemember(YMA13TLSHelloObservation *observation, int kind,
+                                  ssize_t result, int resultErrno) {
+    int savedErrno = errno;
+    observation->firstResult = result;
+    observation->firstErrno = result < 0 ? resultErrno : 0;
+    observation->callKind = kind;
+    os_unfair_lock_lock(&ymA13TLSHelloHistoryLock);
+    ymA13TLSHelloHistory[ymA13TLSHelloHistoryNext] = *observation;
+    ymA13TLSHelloHistoryNext = (ymA13TLSHelloHistoryNext + 1) % YMA13TLSHelloHistoryCount;
+    if (ymA13TLSHelloHistorySize < YMA13TLSHelloHistoryCount) ++ymA13TLSHelloHistorySize;
+    os_unfair_lock_unlock(&ymA13TLSHelloHistoryLock);
+    errno = savedErrno;
+}
+
+static size_t YMA13TLSHelloSnapshot(YMA13TLSHelloObservation output[YMA13TLSHelloHistoryCount]) {
+    int savedErrno = errno;
+    os_unfair_lock_lock(&ymA13TLSHelloHistoryLock);
+    size_t count = ymA13TLSHelloHistorySize;
+    size_t first = (ymA13TLSHelloHistoryNext + YMA13TLSHelloHistoryCount - count) % YMA13TLSHelloHistoryCount;
+    for (size_t i = 0; i < count; ++i)
+        output[i] = ymA13TLSHelloHistory[(first + i) % YMA13TLSHelloHistoryCount];
+    os_unfair_lock_unlock(&ymA13TLSHelloHistoryLock);
+    errno = savedErrno;
+    return count;
+}
 
 static void YMA13TLSCount(YMA13TLSCounter counter) {
     atomic_fetch_add_explicit(&ymA13TLSCounters[counter], 1, memory_order_relaxed);
@@ -169,7 +230,8 @@ static bool YMA13TLSInspect(const struct iovec *iov, int count, size_t total,
     return result == YMA13TLSParseOK;
 }
 
-static size_t YMA13TLSPrefix(int fd, const struct iovec *iov, int count, os_unfair_lock **held) {
+static size_t YMA13TLSPrefix(int fd, const struct iovec *iov, int count, os_unfair_lock **held,
+                             YMA13TLSHelloObservation *observation) {
     *held = NULL;
     if (!atomic_load_explicit(&ymA13TCPSplitReady, memory_order_acquire) ||
         atomic_load_explicit(&ymA13TLSMode, memory_order_relaxed) != YMA13TLSModeTCPSplit ||
@@ -200,6 +262,7 @@ static size_t YMA13TLSPrefix(int fd, const struct iovec *iov, int count, os_unfa
         os_unfair_lock_unlock(lock);
         return 0;
     }
+    YMA13TLSHelloPrepare(observation, bytes, &hello, YMA13TLSModeTCPSplit);
     *held = lock;
     return hello.splitOffset;
 }
@@ -222,8 +285,10 @@ static ssize_t YMA13TLSFinish(ssize_t result, os_unfair_lock *held) {
     return result;
 }
 
-static ssize_t YMA13TLSFinishTCP(ssize_t result, os_unfair_lock *held) {
+static ssize_t YMA13TLSFinishTCP(ssize_t result, os_unfair_lock *held,
+                                 YMA13TLSHelloObservation *observation, int kind) {
     int savedErrno = errno;
+    if (held) YMA13TLSHelloRemember(observation, kind, result, savedErrno);
     if (held && result > 0) {
         YMA13TLSCount(YMA13TLSCountProcessed);
         YMA13TLSCount(YMA13TLSCountTCP);
@@ -243,6 +308,8 @@ typedef struct {
     YMA13TLSRecordPlan plan;
     size_t sourceAccepted, wireAccepted;
     bool tcpSplit;
+    bool firstSendObserved;
+    YMA13TLSHelloObservation observation;
     uint8_t source[YMA13TLSMaxWire];
     uint8_t wire[YMA13TLSMaxWire + 5];
 } YMA13TLSRecordPending;
@@ -278,6 +345,8 @@ static void YMA13TLSRecordDispose(YMA13TLSRecordPending *pending) {
     pending->plan = (YMA13TLSRecordPlan){0};
     pending->sourceAccepted = pending->wireAccepted = 0;
     pending->tcpSplit = false;
+    pending->firstSendObserved = false;
+    pending->observation = (YMA13TLSHelloObservation){0};
     atomic_store_explicit(&pending->descriptorPlusOne, 0, memory_order_release);
 }
 
@@ -443,6 +512,8 @@ static bool YMA13TLSRecordTry(const YMA13TLSRecordCall *call, ssize_t *result) {
             return false;
         }
         pending->tcpSplit = tcpSplit;
+        YMA13TLSHelloPrepare(&pending->observation, source, &hello,
+            tcpSplit ? YMA13TLSModeCombined : YMA13TLSModeRecordSplit);
         atomic_store_explicit(&pending->descriptorPlusOne, call->fd + 1, memory_order_release);
     }
     size_t amount = pending->plan.sourceLength - pending->sourceAccepted;
@@ -466,6 +537,10 @@ static bool YMA13TLSRecordTry(const YMA13TLSRecordCall *call, ssize_t *result) {
         errno = entryErrno;
         ssize_t sent = YMA13TLSRecordEmit(call, pending->wire + pending->wireAccepted, wireLimit - pending->wireAccepted);
         int sendErrno = errno;
+        if (!pending->firstSendObserved) {
+            YMA13TLSHelloRemember(&pending->observation, call->kind, sent, sendErrno);
+            pending->firstSendObserved = true;
+        }
         if (sent <= 0) {
             if (sent < 0 && sendErrno != EAGAIN && sendErrno != EINTR && sendErrno != EWOULDBLOCK)
                 YMA13TLSCount(YMA13TLSCountSendErrors);
@@ -518,10 +593,11 @@ static ssize_t YMA13TLSSend(int fd, const void *bytes, size_t length, int flags)
     if (YMA13TLSRecordTry(&call, &recordResult)) return recordResult;
     errno = entryErrno;
     os_unfair_lock *held = NULL;
+    YMA13TLSHelloObservation observation;
     struct iovec iov = {(void *)bytes, length};
-    size_t prefix = YMA13TLSOrdinaryFlags(flags) ? YMA13TLSPrefix(fd, &iov, 1, &held) : 0;
+    size_t prefix = YMA13TLSOrdinaryFlags(flags) ? YMA13TLSPrefix(fd, &iov, 1, &held, &observation) : 0;
     errno = entryErrno;
-    return YMA13TLSFinishTCP(ymA13RealSend(fd, bytes, prefix ?: length, flags), held);
+    return YMA13TLSFinishTCP(ymA13RealSend(fd, bytes, prefix ?: length, flags), held, &observation, YMA13TLSCallSend);
 }
 
 static ssize_t YMA13TLSWrite(int fd, const void *bytes, size_t length) {
@@ -531,10 +607,11 @@ static ssize_t YMA13TLSWrite(int fd, const void *bytes, size_t length) {
     if (YMA13TLSRecordTry(&call, &recordResult)) return recordResult;
     errno = entryErrno;
     os_unfair_lock *held = NULL;
+    YMA13TLSHelloObservation observation;
     struct iovec iov = {(void *)bytes, length};
-    size_t prefix = YMA13TLSPrefix(fd, &iov, 1, &held);
+    size_t prefix = YMA13TLSPrefix(fd, &iov, 1, &held, &observation);
     errno = entryErrno;
-    return YMA13TLSFinishTCP(ymA13RealWrite(fd, bytes, prefix ?: length), held);
+    return YMA13TLSFinishTCP(ymA13RealWrite(fd, bytes, prefix ?: length), held, &observation, YMA13TLSCallWrite);
 }
 
 static ssize_t YMA13TLSSendto(int fd, const void *bytes, size_t length, int flags,
@@ -546,11 +623,12 @@ static ssize_t YMA13TLSSendto(int fd, const void *bytes, size_t length, int flag
     if (YMA13TLSRecordTry(&call, &recordResult)) return recordResult;
     errno = entryErrno;
     os_unfair_lock *held = NULL;
+    YMA13TLSHelloObservation observation;
     struct iovec iov = {(void *)bytes, length};
     size_t prefix = !address && !addressLength && YMA13TLSOrdinaryFlags(flags) ?
-        YMA13TLSPrefix(fd, &iov, 1, &held) : 0;
+        YMA13TLSPrefix(fd, &iov, 1, &held, &observation) : 0;
     errno = entryErrno;
-    return YMA13TLSFinishTCP(ymA13RealSendto(fd, bytes, prefix ?: length, flags, address, addressLength), held);
+    return YMA13TLSFinishTCP(ymA13RealSendto(fd, bytes, prefix ?: length, flags, address, addressLength), held, &observation, YMA13TLSCallSendto);
 }
 
 static ssize_t YMA13TLSWritev(int fd, const struct iovec *vectors, int count) {
@@ -560,16 +638,17 @@ static ssize_t YMA13TLSWritev(int fd, const struct iovec *vectors, int count) {
     if (YMA13TLSRecordTry(&call, &recordResult)) return recordResult;
     errno = entryErrno;
     os_unfair_lock *held = NULL;
+    YMA13TLSHelloObservation observation;
     struct iovec local[YMA13TLSMaxIOV];
     size_t prefix = 0;
     if (atomic_load_explicit(&ymA13TCPSplitReady, memory_order_acquire) &&
         atomic_load_explicit(&ymA13TLSMode, memory_order_relaxed) == YMA13TLSModeTCPSplit &&
         count > 0 && count <= YMA13TLSMaxIOV && YMA13TLSCopy(local, vectors, (size_t)count * sizeof(*local))) {
-        prefix = YMA13TLSPrefix(fd, local, count, &held);
+        prefix = YMA13TLSPrefix(fd, local, count, &held, &observation);
     }
     int limitedCount = prefix ? YMA13TLSLimitIOV(local, count, prefix) : count;
     errno = entryErrno;
-    return YMA13TLSFinishTCP(ymA13RealWritev(fd, prefix ? local : vectors, limitedCount), held);
+    return YMA13TLSFinishTCP(ymA13RealWritev(fd, prefix ? local : vectors, limitedCount), held, &observation, YMA13TLSCallWritev);
 }
 
 static ssize_t YMA13TLSSendmsg(int fd, const struct msghdr *message, int flags) {
@@ -579,6 +658,7 @@ static ssize_t YMA13TLSSendmsg(int fd, const struct msghdr *message, int flags) 
     if (YMA13TLSRecordTry(&call, &recordResult)) return recordResult;
     errno = entryErrno;
     os_unfair_lock *held = NULL;
+    YMA13TLSHelloObservation observation;
     struct msghdr localMessage;
     struct iovec local[YMA13TLSMaxIOV];
     size_t prefix = 0;
@@ -589,14 +669,14 @@ static ssize_t YMA13TLSSendmsg(int fd, const struct msghdr *message, int flags) 
         !localMessage.msg_control && !localMessage.msg_controllen && !localMessage.msg_flags &&
         localMessage.msg_iovlen > 0 && localMessage.msg_iovlen <= YMA13TLSMaxIOV &&
         YMA13TLSCopy(local, localMessage.msg_iov, (size_t)localMessage.msg_iovlen * sizeof(*local))) {
-        prefix = YMA13TLSPrefix(fd, local, localMessage.msg_iovlen, &held);
+        prefix = YMA13TLSPrefix(fd, local, localMessage.msg_iovlen, &held, &observation);
     }
     if (prefix) {
         localMessage.msg_iovlen = YMA13TLSLimitIOV(local, localMessage.msg_iovlen, prefix);
         localMessage.msg_iov = local;
     }
     errno = entryErrno;
-    return YMA13TLSFinishTCP(ymA13RealSendmsg(fd, prefix ? &localMessage : message, flags), held);
+    return YMA13TLSFinishTCP(ymA13RealSendmsg(fd, prefix ? &localMessage : message, flags), held, &observation, YMA13TLSCallSendmsg);
 }
 
 %group YMA13EnvoyQUICOff
@@ -738,6 +818,7 @@ static NSString *YMA13TLSInstallDescription(int state) {
         case YMA13TLSInstallClass: return @"skip: class missing";
         case YMA13TLSInstallSelector: return @"skip: getter missing";
         case YMA13TLSInstallABI: return @"skip: getter ABI mismatch";
+        case YMA13TLSInstallEngine: return @"skip: engine startup failed; see listener/guard errno";
     }
     return @"unknown";
 }
@@ -751,8 +832,31 @@ static NSString *YMA13TLSModeDescription(int mode) {
     }
 }
 
+static NSString *YMA13TLSHelloHistoryDescription(void) {
+    YMA13TLSHelloObservation entries[YMA13TLSHelloHistoryCount];
+    size_t count = YMA13TLSHelloSnapshot(entries);
+    if (!count) return @"Recent Hello attempts: none";
+    NSString *description = @"Recent Hello attempts (oldest first; split +bytes from SNI start):";
+    for (size_t i = 0; i < count; ++i) {
+        const YMA13TLSHelloObservation *entry = &entries[i];
+        const char *call = "unknown";
+        switch (entry->callKind) {
+            case YMA13TLSCallSend: call = "send"; break;
+            case YMA13TLSCallWrite: call = "write"; break;
+            case YMA13TLSCallSendto: call = "sendto"; break;
+            case YMA13TLSCallWritev: call = "writev"; break;
+            case YMA13TLSCallSendmsg: call = "sendmsg"; break;
+        }
+        description = [description stringByAppendingFormat:@"\n%s | +%lu B | %@ %s=%lld errno=%d",
+            entry->hostname, (unsigned long)entry->splitInName, YMA13TLSModeDescription(entry->mode),
+            call, (long long)entry->firstResult, entry->firstErrno];
+    }
+    return [description stringByAppendingString:
+        @"\nFirst real syscall per attempt; accepted wire bytes, not a server acknowledgement. Initial failures/retries can appear separately."];
+}
+
 NSString *YMA13TLSDiagnosticSummary(void) {
-    return @"TLS / HAM runtime status";
+    return @"DPI Lab / Network diagnostics V2";
 }
 
 static NSString *YMA13TLSRebinderDescription(void) {
@@ -781,8 +885,8 @@ NSString *YMA13TLSDiagnosticDetails(void) {
     uint64_t skipped = counts[YMA13TLSCountUnknownExtension] + counts[YMA13TLSCountPartial] +
         counts[YMA13TLSCountNotAllowlisted] + counts[YMA13TLSCountNonFresh] +
         counts[YMA13TLSCountUnsupported] + counts[YMA13TLSCountNoDelayFailed] + counts[YMA13TLSCountResourceBypass];
-    return [NSString stringWithFormat:
-        @"Mode at launch: %@\nRebinder: %@\n"
+    NSString *legacy = [NSString stringWithFormat:
+        @"Legacy mode at launch: %@\nLegacy rebinder: %@\n"
          "QUIC YTHotConfig: %@\nQUIC SharedConfig: %@\n"
          "QUIC getter calls: %llu / %llu\n"
          "Hello starts: %llu (TCP %llu, record %llu; combined counted once)\n"
@@ -790,8 +894,9 @@ NSString *YMA13TLSDiagnosticDetails(void) {
          "unknown ext %llu | partial %llu | not allowlisted %llu | non-fresh %llu\n"
          "unsupported/ECH %llu | NODELAY failed %llu | resource/guard %llu\n"
          "Non-transient Hello send errors: %llu\n"
+         "%@\n"
          "HAM Envoy getter: %@; URLSession getter: %@\nCompletion hooks: %@\n%@\n"
-         "API youtubei.googleapis.com: light policy; combined uses record only. Record modes require O_NONBLOCK. Main-image sockets only; no UDP capture or TCP packet-boundary guarantee.",
+         "Legacy-only API policy: youtubei.googleapis.com light; combined uses record only. Legacy record modes require O_NONBLOCK. Main-image sockets only; legacy has no UDP capture or TCP packet-boundary guarantee.",
         YMA13TLSModeDescription(atomic_load_explicit(&ymA13TLSMode, memory_order_relaxed)),
         YMA13TLSRebinderDescription(),
         YMA13TLSInstallDescription(atomic_load_explicit(&ymA13TLSQUICStates[0], memory_order_relaxed)),
@@ -805,10 +910,36 @@ NSString *YMA13TLSDiagnosticDetails(void) {
         (unsigned long long)counts[YMA13TLSCountNotAllowlisted], (unsigned long long)counts[YMA13TLSCountNonFresh],
         (unsigned long long)counts[YMA13TLSCountUnsupported], (unsigned long long)counts[YMA13TLSCountNoDelayFailed],
         (unsigned long long)counts[YMA13TLSCountResourceBypass], (unsigned long long)counts[YMA13TLSCountSendErrors],
+        YMA13TLSHelloHistoryDescription(),
         YMA13TLSInstallDescription(atomic_load_explicit(&ymA13TLSMetricStates[0], memory_order_relaxed)),
         YMA13TLSInstallDescription(atomic_load_explicit(&ymA13TLSMetricStates[1], memory_order_relaxed)),
         YMA13TLSInstallDescription(atomic_load_explicit(&ymA13TLSCompletionState, memory_order_relaxed)),
         YMA13TLSTaskMetricsDescription()];
+    return [NSString stringWithFormat:
+        @"DPI Lab preset at launch: %d; diagnostics %@\n"
+         "Image 0 Lab rebinder: %@ (result %d)\n"
+         "TCP connect/getpeername/close hooks: %@; UDP sendto/sendmsg hooks: %@\n"
+         "Disable Envoy QUIC at launch: %@ (QUIC decoy requires OFF)\n"
+         "Loopback policy: exact API %@; other domains %d (Same=0/Light=1/Bypass=2); rotator %@\n"
+         "Pipeline: tlsrec=%d split=%d count=%d step=%d pause=%dms; disorder=%d point=%d TTL=%d drain=%dms fastTail=%d\n"
+         "UDP config: mode=%d TTL=%d repeat=%d pause=%dms decoySNI=%d\n"
+         "UDP route: image 0 imports sendto/sendmsg; 8/3 direct stub callers in 21.51.1 include MDX/Chromecast. Envoy QUIC attribution is unconfirmed until UDP443/Initial counters increase.\n"
+         "%@\n%@\n%@",
+        ymDPILabLaunchConfig.preset, ymDPILabLaunchConfig.diagnostics ? @"ON" : @"OFF",
+        YMA13TLSInstallDescription(atomic_load(&ymDPILabTransportState)),
+        atomic_load(&ymDPILabTransportResult),
+        YMA13TLSInstallDescription(atomic_load(&ymDPILabLoopHookState)),
+        YMA13TLSInstallDescription(atomic_load(&ymDPILabUDPHookState)),
+        atomic_load(&ymA13TLSQUICStates[0]) != YMA13TLSInstallOff ||
+            atomic_load(&ymA13TLSQUICStates[1]) != YMA13TLSInstallOff ? @"requested ON; see getter statuses" : @"OFF",
+        ymDPILabLaunchConfig.api ? @"ON" : @"OFF", ymDPILabLaunchConfig.otherPolicy,
+        ymDPILabLaunchConfig.rotator ? @"ON" : @"OFF",
+        ymDPILabLaunchConfig.tlsrec, ymDPILabLaunchConfig.split, ymDPILabLaunchConfig.multiCount,
+        ymDPILabLaunchConfig.step, ymDPILabLaunchConfig.pauseMs, ymDPILabLaunchConfig.disorder,
+        ymDPILabLaunchConfig.disorderPoint, ymDPILabLaunchConfig.ttl, ymDPILabLaunchConfig.drainMs,
+        ymDPILabLaunchConfig.fastTail, ymDPILabLaunchConfig.udpMode, ymDPILabLaunchConfig.udpTTL,
+        ymDPILabLaunchConfig.udpRepeat, ymDPILabLaunchConfig.udpPauseMs, ymDPILabLaunchConfig.udpSNI,
+        YMDPILabLoopbackDetails(), YMDPILabQUICDetails(), legacy];
 }
 
 static bool YMA13TLSMethodMatches(Class cls, SEL selector, char result, unsigned int arguments) {
@@ -848,13 +979,57 @@ static int YMA13TLSPairState(_Atomic(int) states[2]) {
     return first == YMA13TLSInstallOK ? second : first;
 }
 
+static bool YMDPILabAddBinding(YMA13MainBinding *bindings, size_t *count,
+                              const char *symbol, void *replacement, bool required) {
+    void *original = dlsym(RTLD_DEFAULT, symbol);
+    if (!original && !required) return true;
+    bindings[(*count)++] = (YMA13MainBinding){symbol, replacement, original, required};
+    return original || !required;
+}
+
+static void YMDPILabInstallTransport(void) {
+    if (ymDPILabLaunchConfig.engine != 1 && !ymDPILabLaunchConfig.udpMode) return;
+    YMA13MainBinding bindings[8];
+    size_t count = 0;
+    bool symbols = true;
+    bool loop = ymDPILabLaunchConfig.engine == 1 && YMDPILabLoopbackStart(ymDPILabLaunchConfig);
+    bool udp = ymDPILabLaunchConfig.udpMode && YMDPILabQUICStart(ymDPILabLaunchConfig);
+    if (ymDPILabLaunchConfig.engine == 1) atomic_store(&ymDPILabLoopHookState, YMA13TLSInstallEngine);
+    if (ymDPILabLaunchConfig.udpMode) atomic_store(&ymDPILabUDPHookState, YMA13TLSInstallEngine);
+    if (loop) {
+        symbols &= YMDPILabAddBinding(bindings, &count, "connect", (void *)YMDPILabConnect, true);
+        symbols &= YMDPILabAddBinding(bindings, &count, "getpeername", (void *)YMDPILabGetpeername, true);
+        symbols &= YMDPILabAddBinding(bindings, &count, "close$NOCANCEL", (void *)YMDPILabCloseNoCancel, true);
+        symbols &= YMDPILabAddBinding(bindings, &count, "close", (void *)YMDPILabClose, false);
+    }
+    if (udp) {
+        symbols &= YMDPILabAddBinding(bindings, &count, "sendto", (void *)YMDPILabUDPSendto, true);
+        symbols &= YMDPILabAddBinding(bindings, &count, "sendmsg", (void *)YMDPILabUDPSendmsg, true);
+    }
+    if (!count) {
+        // Both starts failed: no import audit or GOT transaction was attempted.
+        atomic_store(&ymDPILabTransportState, YMA13TLSInstallEngine);
+        return;
+    }
+    YMA13MainRebindStatus status = symbols ? YMA13RebindMain(bindings, count) : YMA13MainRebindMissing;
+    atomic_store(&ymDPILabTransportResult, status);
+    atomic_store(&ymDPILabTransportState, status == YMA13MainRebindOK ? YMA13TLSInstallOK :
+        symbols ? YMA13TLSInstallRebinder : YMA13TLSInstallSymbols);
+    if (loop) atomic_store(&ymDPILabLoopHookState, atomic_load(&ymDPILabTransportState));
+    if (udp) atomic_store(&ymDPILabUDPHookState, atomic_load(&ymDPILabTransportState));
+    if (status != YMA13MainRebindOK) {
+        if (loop) YMDPILabLoopbackStop();
+        if (udp) YMDPILabQUICStop();
+    }
+}
+
 %ctor {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    // Keep persisted indexes TCP=0, TLS Record=1, Off=2, Combined=3.
-    if (![defaults objectForKey:A13ClientHelloSplitMode] && [defaults boolForKey:A13TCPClientHelloSplitEnabled]) {
-        [defaults setInteger:0 forKey:A13ClientHelloSplitMode];
-    }
-    [defaults registerDefaults:@{A13EnvoyQUICOffEnabled: @NO, A13ClientHelloSplitMode: @2}];
+    // DPI Lab starts Off even if a previous build had legacy Split selected.
+    // QUIC remains an independent, pre-engine setting.
+    [defaults registerDefaults:@{A13EnvoyQUICOffEnabled: @NO}];
+    ymDPILabLaunchConfig = YMDPILabLoadPreferences(defaults);
+    atomic_store(&ymDPILabTransportState, YMA13TLSInstallOff);
     NSBundle *bundle = NSBundle.mainBundle;
     if (![[bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] isEqualToString:@"21.51.1"] ||
         ![[bundle objectForInfoDictionaryKey:@"CFBundleExecutable"] isEqualToString:@"YouTube"]) {
@@ -890,50 +1065,59 @@ static int YMA13TLSPairState(_Atomic(int) states[2]) {
         atomic_store(&ymA13TLSQUICStates[0], YMA13TLSInstallOff);
         atomic_store(&ymA13TLSQUICStates[1], YMA13TLSInstallOff);
     }
-    // Observe both stacks even in Off mode, making baseline tests comparable.
-    YMA13TLSTaskMetricsInitialize();
-    Class envoyTask = NSClassFromString(@"HAMEnvoyDataLoadTask");
-    Class sessionTask = NSClassFromString(@"HAMURLSessionDataLoadTask");
-    SEL bytesSelector = @selector(countOfBytesReceived);
-    IMP beforeEnvoy = NULL, beforeSession = NULL;
-    if (YMA13TLSPrepareGetter(&ymA13TLSMetricStates[0], envoyTask, bytesSelector, 'q', &beforeEnvoy)) {
-        %init(YMA13TLSHAMMetrics);
-        YMA13TLSConfirmGetter(&ymA13TLSMetricStates[0], envoyTask, bytesSelector, beforeEnvoy);
-    }
-    if (YMA13TLSPrepareGetter(&ymA13TLSMetricStates[1], sessionTask, bytesSelector, 'q', &beforeSession)) {
-        %init(YMA13TLSHAMSessionMetrics);
-        YMA13TLSConfirmGetter(&ymA13TLSMetricStates[1], sessionTask, bytesSelector, beforeSession);
-    }
-    atomic_store(&ymA13TLSMetricsState, YMA13TLSPairState(ymA13TLSMetricStates));
-    NSArray<NSString *> *completionClasses = @[@"MLMediaDataLoadTask", @"MLNetworkChunkLoadTask",
-        @"MLHAMDataLoadTaskObserverImpl", @"MLOnesieConnectionOpener", @"MLOnesieUMPFetcherTask",
-        @"MLNetFetchCallbacks", @"HAMFileDownloadTask", @"HAMNetworkChunkLoadTask",
-        @"HAMCompletionBlockDataLoadTaskDelegate"];
-    SEL completionSelector = @selector(dataLoadTask:didCompleteWithError:);
-    IMP beforeCompletion[9];
-    bool completionMethods = true;
-    for (NSUInteger i = 0; i < completionClasses.count; ++i) {
-        Class cls = NSClassFromString(completionClasses[i]);
-        if (!YMA13TLSMethodMatches(cls, completionSelector, 'v', 4)) {
-            completionMethods = false;
-            break;
+    // Off baseline capture is explicit opt-in. No associated objects, getter
+    // hooks or completion observers are installed otherwise.
+    if (ymDPILabLaunchConfig.diagnostics) {
+        YMA13TLSTaskMetricsInitialize();
+        Class envoyTask = NSClassFromString(@"HAMEnvoyDataLoadTask");
+        Class sessionTask = NSClassFromString(@"HAMURLSessionDataLoadTask");
+        SEL bytesSelector = @selector(countOfBytesReceived);
+        IMP beforeEnvoy = NULL, beforeSession = NULL;
+        if (YMA13TLSPrepareGetter(&ymA13TLSMetricStates[0], envoyTask, bytesSelector, 'q', &beforeEnvoy)) {
+            %init(YMA13TLSHAMMetrics);
+            YMA13TLSConfirmGetter(&ymA13TLSMetricStates[0], envoyTask, bytesSelector, beforeEnvoy);
         }
-        beforeCompletion[i] = method_getImplementation(class_getInstanceMethod(cls, completionSelector));
-    }
-    if (completionMethods) {
-        %init(YMA13TLSHAMCompletions);
-        bool installed = true;
+        if (YMA13TLSPrepareGetter(&ymA13TLSMetricStates[1], sessionTask, bytesSelector, 'q', &beforeSession)) {
+            %init(YMA13TLSHAMSessionMetrics);
+            YMA13TLSConfirmGetter(&ymA13TLSMetricStates[1], sessionTask, bytesSelector, beforeSession);
+        }
+        atomic_store(&ymA13TLSMetricsState, YMA13TLSPairState(ymA13TLSMetricStates));
+        NSArray<NSString *> *completionClasses = @[@"MLMediaDataLoadTask", @"MLNetworkChunkLoadTask",
+            @"MLHAMDataLoadTaskObserverImpl", @"MLOnesieConnectionOpener", @"MLOnesieUMPFetcherTask",
+            @"MLNetFetchCallbacks", @"HAMFileDownloadTask", @"HAMNetworkChunkLoadTask",
+            @"HAMCompletionBlockDataLoadTaskDelegate"];
+        SEL completionSelector = @selector(dataLoadTask:didCompleteWithError:);
+        IMP beforeCompletion[9];
+        bool completionMethods = true;
         for (NSUInteger i = 0; i < completionClasses.count; ++i) {
             Class cls = NSClassFromString(completionClasses[i]);
-            if (beforeCompletion[i] == method_getImplementation(class_getInstanceMethod(cls, completionSelector))) installed = false;
+            if (!YMA13TLSMethodMatches(cls, completionSelector, 'v', 4)) {
+                completionMethods = false;
+                break;
+            }
+            beforeCompletion[i] = method_getImplementation(class_getInstanceMethod(cls, completionSelector));
         }
-        atomic_store(&ymA13TLSCompletionState, installed ? YMA13TLSInstallOK : YMA13TLSInstallUnchanged);
+        if (completionMethods) {
+            %init(YMA13TLSHAMCompletions);
+            bool installed = true;
+            for (NSUInteger i = 0; i < completionClasses.count; ++i) {
+                Class cls = NSClassFromString(completionClasses[i]);
+                if (beforeCompletion[i] == method_getImplementation(class_getInstanceMethod(cls, completionSelector))) installed = false;
+            }
+            atomic_store(&ymA13TLSCompletionState, installed ? YMA13TLSInstallOK : YMA13TLSInstallUnchanged);
+        } else {
+            atomic_store(&ymA13TLSCompletionState, YMA13TLSInstallMethods);
+        }
     } else {
-        atomic_store(&ymA13TLSCompletionState, YMA13TLSInstallMethods);
+        atomic_store(&ymA13TLSMetricsState, YMA13TLSInstallOff);
+        atomic_store(&ymA13TLSMetricStates[0], YMA13TLSInstallOff);
+        atomic_store(&ymA13TLSMetricStates[1], YMA13TLSInstallOff);
+        atomic_store(&ymA13TLSCompletionState, YMA13TLSInstallOff);
     }
-    NSInteger selection = [defaults integerForKey:A13ClientHelloSplitMode];
-    int mode = selection == 0 ? YMA13TLSModeTCPSplit : selection == 1 ? YMA13TLSModeRecordSplit :
-        selection == 3 ? YMA13TLSModeCombined : YMA13TLSModeOff;
+    // Main executable only: the dylib and FFmpeg socket imports are untouched.
+    YMDPILabInstallTransport();
+    int mode = ymDPILabLaunchConfig.engine == 2 ? YMA13TLSModeTCPSplit :
+        ymDPILabLaunchConfig.engine == 3 ? YMA13TLSModeRecordSplit : YMA13TLSModeOff;
     if (mode == YMA13TLSModeOff) {
         atomic_store(&ymA13TLSRebinderState, YMA13TLSInstallOff);
         return;

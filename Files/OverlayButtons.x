@@ -1,4 +1,5 @@
 #import "Headers.h"
+#import <stdatomic.h>
 
 static NSString *YouModUpdateSpeedLabel = @"YouModUpdateSpeedLabel";
 static NSString *currentSpeedLabel = @"1x";
@@ -11,7 +12,44 @@ static NSString *YouModUpdateSleepTimerButton = @"YouModUpdateSleepTimerButton";
 
 #pragma mark - YMOverlayButtonSpec
 
+static void YMOverlayRegistryDidChange(YMOverlayButtonSpec *spec);
+
 @implementation YMOverlayButtonSpec
+@synthesize identifier = _identifier;
+@synthesize sortOrder = _sortOrder;
+
+- (void)setIdentifier:(NSString *)identifier {
+    @synchronized (YMOverlayButtonSpec.class) {
+        if ([_identifier isEqualToString:identifier] || _identifier == identifier) return;
+        _identifier = [identifier copy];
+        YMOverlayRegistryDidChange(self);
+    }
+}
+
+- (void)setSortOrder:(NSInteger)sortOrder {
+    @synchronized (YMOverlayButtonSpec.class) {
+        if (_sortOrder == sortOrder) return;
+        _sortOrder = sortOrder;
+        YMOverlayRegistryDidChange(self);
+    }
+}
+@end
+
+// Published as a single immutable snapshot; view-dependent visibility stays live.
+@interface YMOverlayLayoutSnapshot : NSObject
+@property (nonatomic, copy) NSArray<YMOverlayButtonSpec *> *registered;
+@property (nonatomic, copy) NSArray<YMOverlayButtonSpec *> *ordered;
+@property (nonatomic, copy) NSArray<YMOverlayButtonSpec *> *top;
+@property (nonatomic, copy) NSArray<YMOverlayButtonSpec *> *bottom;
+@property (nonatomic, copy) NSSet<YMOverlayButtonSpec *> *topMembers;
+@property (nonatomic, copy) NSSet<YMOverlayButtonSpec *> *bottomMembers;
+@property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *enabled;
+@property (nonatomic, copy) NSSet<NSString *> *bottomIDs;
+@property (nonatomic, assign) BOOL sleepEntryInOverlay;
+@property (nonatomic, assign) unsigned long preferencesGeneration;
+@end
+
+@implementation YMOverlayLayoutSnapshot
 @end
 
 #pragma mark - Registry
@@ -25,117 +63,173 @@ static const CGFloat YMOverlayButtonTopInset = 52.0; // fallback row top when th
 static const CGFloat YMOverlayButtonEdgePadding = 12.0; // fallback right padding when the gear isn't found
 static const CGFloat YMOverlayTextButtonWidth = 30.0;
 
-static NSMutableArray<YMOverlayButtonSpec *> *gOverlayButtons = nil;
+static NSMutableArray<YMOverlayButtonSpec *> *gOverlayButtons;
+static NSArray<YMOverlayButtonSpec *> *gSortedOverlayButtons;
+static YMOverlayLayoutSnapshot *gOverlayLayoutSnapshot;
 static NSInteger gOverlayButtonNextTag = YMOverlayButtonBaseTag;
+static _Atomic(unsigned long) gOverlayPreferencesGeneration = 1;
+
+static void YMOverlayRegistryDidChange(YMOverlayButtonSpec *spec) {
+    @synchronized (YMOverlayButtonSpec.class) {
+        if (![gOverlayButtons containsObject:spec]) return;
+        gSortedOverlayButtons = nil;
+        gOverlayLayoutSnapshot = nil;
+    }
+}
 
 void YMRegisterOverlayButton(YMOverlayButtonSpec *spec) {
     if (!spec || spec.identifier.length == 0) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ gOverlayButtons = [NSMutableArray array]; });
-
-    // Replace any previous registration with the same identifier (idempotent).
-    for (YMOverlayButtonSpec *existing in [gOverlayButtons copy]) {
-        if ([existing.identifier isEqualToString:spec.identifier]) {
+    @synchronized (YMOverlayButtonSpec.class) {
+        if (!gOverlayButtons) gOverlayButtons = [NSMutableArray array];
+        for (NSUInteger index = 0; index < gOverlayButtons.count; index++) {
+            YMOverlayButtonSpec *existing = gOverlayButtons[index];
+            if (![existing.identifier isEqualToString:spec.identifier]) continue;
+            if (existing == spec) return;
             spec.viewTag = existing.viewTag;
-            [gOverlayButtons removeObject:existing];
+            [gOverlayButtons removeObjectAtIndex:index];
+            break;
         }
+        if (spec.viewTag == 0) spec.viewTag = gOverlayButtonNextTag++;
+        [gOverlayButtons addObject:spec];
+        gSortedOverlayButtons = nil;
+        gOverlayLayoutSnapshot = nil;
     }
-    if (spec.viewTag == 0) spec.viewTag = gOverlayButtonNextTag++;
-    [gOverlayButtons addObject:spec];
 }
 
 NSArray<YMOverlayButtonSpec *> *YMRegisteredOverlayButtons(void) {
-    if (!gOverlayButtons) return @[];
-    return [gOverlayButtons sortedArrayUsingComparator:^NSComparisonResult(YMOverlayButtonSpec *a, YMOverlayButtonSpec *b) {
-        if (a.sortOrder == b.sortOrder) return [a.identifier compare:b.identifier];
-        return a.sortOrder < b.sortOrder ? NSOrderedAscending : NSOrderedDescending;
-    }];
+    @synchronized (YMOverlayButtonSpec.class) {
+        if (!gSortedOverlayButtons) {
+            gSortedOverlayButtons = [gOverlayButtons sortedArrayUsingComparator:^NSComparisonResult(YMOverlayButtonSpec *a, YMOverlayButtonSpec *b) {
+                if (a.sortOrder == b.sortOrder) return [a.identifier compare:b.identifier];
+                return a.sortOrder < b.sortOrder ? NSOrderedAscending : NSOrderedDescending;
+            }] ?: @[];
+        }
+        return gSortedOverlayButtons;
+    }
+}
+
+static YMOverlayLayoutSnapshot *YMOverlayCurrentSnapshot(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Notifications can arrive off-main or during a defaults read. Only mark
+        // dirty here; a reader's immutable snapshot is never modified in place.
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            atomic_fetch_add_explicit(&gOverlayPreferencesGeneration, 1, memory_order_relaxed);
+        }];
+    });
+    @synchronized (YMOverlayButtonSpec.class) {
+        unsigned long generation = atomic_load_explicit(&gOverlayPreferencesGeneration, memory_order_relaxed);
+        if (gOverlayLayoutSnapshot && gOverlayLayoutSnapshot.preferencesGeneration == generation) return gOverlayLayoutSnapshot;
+
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSArray *savedOrder = [defaults arrayForKey:OverlayButtonOrder];
+        NSMutableDictionary<NSString *, NSDictionary *> *entries = [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *bottomIDs = [NSMutableSet set];
+        for (NSDictionary *entry in savedOrder) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *identifier = entry[@"id"];
+            if (![identifier isKindOfClass:NSString.class] || !identifier.length || entries[identifier]) continue;
+            entries[identifier] = entry;
+            if ([entry[@"bottom"] boolValue]) [bottomIDs addObject:identifier];
+        }
+        NSMutableDictionary<NSString *, NSNumber *> *enabled = [NSMutableDictionary dictionary];
+        for (NSString *identifier in entries) enabled[identifier] = @([entries[identifier][@"enabled"] boolValue]);
+        if (!savedOrder.count) {
+            enabled[@"mute.video"] = @([defaults boolForKey:MuteButton]);
+            enabled[@"speed.video"] = @([defaults boolForKey:SpeedButton]);
+            enabled[@"quality.video"] = @([defaults boolForKey:QualityButton]);
+            enabled[@"share.video"] = @([defaults boolForKey:ShareButton]);
+            enabled[@"loop.video"] = @([defaults boolForKey:LoopButton]);
+            enabled[@"caption.video"] = @([defaults boolForKey:CaptionButton]);
+        }
+        // These two controls deliberately ignore the saved row toggle.
+        enabled[@"download.video"] = @([defaults boolForKey:DownloadManager] && [defaults integerForKey:DownloadButtonPosition] != DownloadButtonPositionUnderPlayer);
+        enabled[@"sponsorblock.toggle"] = @([defaults boolForKey:SBEnabled] && [defaults boolForKey:SBShowButton]);
+
+        NSArray<YMOverlayButtonSpec *> *registered = YMRegisteredOverlayButtons();
+        NSMutableDictionary<NSString *, YMOverlayButtonSpec *> *lookup = [NSMutableDictionary dictionary];
+        for (YMOverlayButtonSpec *spec in registered) {
+            if (spec.identifier.length) lookup[spec.identifier] = spec;
+        }
+        NSMutableArray<YMOverlayButtonSpec *> *ordered = [NSMutableArray array];
+        NSMutableSet<NSString *> *savedIDs = [NSMutableSet set];
+        for (NSDictionary *entry in savedOrder) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *identifier = entry[@"id"];
+            if (![identifier isKindOfClass:NSString.class] || !identifier.length || [savedIDs containsObject:identifier]) continue;
+            [savedIDs addObject:identifier];
+            YMOverlayButtonSpec *spec = lookup[identifier];
+            if (spec && [enabled[identifier] boolValue]) [ordered addObject:spec];
+        }
+        for (YMOverlayButtonSpec *spec in registered) {
+            if (!spec.identifier.length) continue;
+            if ([savedIDs containsObject:spec.identifier]) continue;
+            NSNumber *isEnabled = enabled[spec.identifier];
+            if (!isEnabled || isEnabled.boolValue) [ordered addObject:spec];
+        }
+        NSMutableArray<YMOverlayButtonSpec *> *top = [NSMutableArray array];
+        NSMutableArray<YMOverlayButtonSpec *> *bottom = [NSMutableArray array];
+        for (YMOverlayButtonSpec *spec in ordered) {
+            if ([bottomIDs containsObject:spec.identifier]) [bottom addObject:spec];
+            else [top addObject:spec];
+        }
+        YMOverlayLayoutSnapshot *snapshot = [[YMOverlayLayoutSnapshot alloc] init];
+        snapshot.registered = registered;
+        snapshot.ordered = ordered;
+        snapshot.top = top;
+        snapshot.bottom = bottom;
+        snapshot.topMembers = [NSSet setWithArray:top];
+        snapshot.bottomMembers = [NSSet setWithArray:bottom];
+        snapshot.enabled = enabled;
+        snapshot.bottomIDs = bottomIDs;
+        NSInteger sleepEntry = [defaults integerForKey:SleepTimerEntry];
+        snapshot.sleepEntryInOverlay = sleepEntry == 2 || sleepEntry == 3;
+        snapshot.preferencesGeneration = generation;
+        gOverlayLayoutSnapshot = snapshot;
+        return snapshot;
+    }
 }
 
 BOOL YMIsOverlayButtonEnabled(NSString *identifier) {
-    if (!identifier || identifier.length == 0) return NO;
-    if ([identifier isEqualToString:@"download.video"]) {
-        if (!IS_ENABLED(DownloadManager)) return NO;
-        return INTFORVAL(DownloadButtonPosition) != DownloadButtonPositionUnderPlayer;
-    }
-    if ([identifier isEqualToString:@"sponsorblock.toggle"]) return IS_ENABLED(SBEnabled) && IS_ENABLED(SBShowButton);
-    NSArray *savedOrder = [[NSUserDefaults standardUserDefaults] arrayForKey:OverlayButtonOrder];
-    if (savedOrder.count > 0) {
-        for (NSDictionary *entry in savedOrder) {
-            if ([entry[@"id"] isEqualToString:identifier]) {
-                return [entry[@"enabled"] boolValue];
-            }
-        }
-        return YES;
-    }
-    // Fallback migration for legacy keys if custom order is not saved yet
-    if ([identifier isEqualToString:@"mute.video"]) return IS_ENABLED(MuteButton);
-    else if ([identifier isEqualToString:@"speed.video"]) return IS_ENABLED(SpeedButton);
-    else if ([identifier isEqualToString:@"quality.video"]) return IS_ENABLED(QualityButton);
-    else if ([identifier isEqualToString:@"share.video"]) return IS_ENABLED(ShareButton);
-    else if ([identifier isEqualToString:@"loop.video"]) return IS_ENABLED(LoopButton);
-    else if ([identifier isEqualToString:@"caption.video"]) return IS_ENABLED(CaptionButton);
-    else if ([identifier isEqualToString:@"download.video"]) return IS_ENABLED(DownloadManager) && INTFORVAL(DownloadButtonPosition) != DownloadButtonPositionUnderPlayer;
-    return YES;
+    if (!identifier.length) return NO;
+    NSNumber *enabled = YMOverlayCurrentSnapshot().enabled[identifier];
+    return enabled ? enabled.boolValue : YES;
 }
 
-// Whether a button goes in the bottom bar (YTInlinePlayerBarContainerView) instead of the top
-// overlay row. Persisted as "bottom" in the OverlayButtonOrder prefs array; defaults to NO.
+// Saved "bottom" flag; enabled state and playback visibility remain independent.
 BOOL YMIsOverlayButtonBottom(NSString *identifier) {
-    if (!identifier || identifier.length == 0) return NO;
-    NSArray *savedOrder = [[NSUserDefaults standardUserDefaults] arrayForKey:OverlayButtonOrder];
-    for (NSDictionary *entry in savedOrder) {
-        if ([entry[@"id"] isEqualToString:identifier]) {
-            return [entry[@"bottom"] boolValue];
-        }
-    }
-    return NO;
+    return identifier.length && [YMOverlayCurrentSnapshot().bottomIDs containsObject:identifier];
 }
 
 NSArray<YMOverlayButtonSpec *> *YMOrderedOverlayButtons(void) {
-    if (!gOverlayButtons || gOverlayButtons.count == 0) return @[];
-
-    NSMutableDictionary<NSString *, YMOverlayButtonSpec *> *lookup = [NSMutableDictionary dictionary];
-    for (YMOverlayButtonSpec *spec in gOverlayButtons) {
-        if (spec.identifier) lookup[spec.identifier] = spec;
-    }
-
-    NSArray *savedOrder = [[NSUserDefaults standardUserDefaults] arrayForKey:OverlayButtonOrder];
-    NSMutableArray<YMOverlayButtonSpec *> *ordered = [NSMutableArray array];
-    NSMutableSet<NSString *> *savedIds = [NSMutableSet set];
-
-    if (savedOrder.count > 0) {
-        for (NSDictionary *entry in savedOrder) {
-            NSString *ident = entry[@"id"];
-            if (ident) [savedIds addObject:ident];
-            BOOL enabled;
-            if ([ident isEqualToString:@"sponsorblock.toggle"] || [ident isEqualToString:@"download.video"]) {
-                enabled = YMIsOverlayButtonEnabled(ident);
-            } else {
-                enabled = [entry[@"enabled"] boolValue];
-            }
-            if (!enabled) continue;
-            YMOverlayButtonSpec *spec = lookup[ident];
-            if (spec) [ordered addObject:spec];
-        }
-        // Append any registered specs not present in savedOrder
-        for (YMOverlayButtonSpec *spec in YMRegisteredOverlayButtons()) {
-            if (![savedIds containsObject:spec.identifier] && YMIsOverlayButtonEnabled(spec.identifier)) {
-                [ordered addObject:spec];
-            }
-        }
-    } else {
-        for (YMOverlayButtonSpec *spec in YMRegisteredOverlayButtons()) {
-            if (YMIsOverlayButtonEnabled(spec.identifier)) {
-                [ordered addObject:spec];
-            }
-        }
-    }
-
-    return ordered;
+    return YMOverlayCurrentSnapshot().ordered;
 }
 
 #pragma mark - Helpers
+
+static void YMOverlayUpdateFrostedBackground(YTInlinePlayerBarContainerView *view, CGRect unionFrame, UIView *firstButton) {
+    UIView *background = [view viewWithTag:YMFrostedBackgroundTag];
+    if (!firstButton) {
+        [background removeFromSuperview];
+        return;
+    }
+    if (!background) {
+        background = [[UIView alloc] initWithFrame:unionFrame];
+        background.tag = YMFrostedBackgroundTag;
+        background.userInteractionEnabled = NO;
+        background.clipsToBounds = YES;
+        [YMOverlayHelpers maybeApplyFrostedGlass:nil toView:background];
+        for (UIView *sub in background.subviews) {
+            sub.frame = background.bounds;
+            sub.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+        [view insertSubview:background belowSubview:firstButton];
+    } else {
+        background.frame = unionFrame;
+    }
+    background.layer.cornerRadius = CGRectGetHeight(unionFrame) / 2.0;
+    background.alpha = firstButton.alpha;
+}
 
 @implementation YMOverlayHelpers
 
@@ -298,36 +392,11 @@ NSArray<YMOverlayButtonSpec *> *YMOrderedOverlayButtons(void) {
 // Frosted-glass pill sized to the union of the bottom-row buttons, kept below them
 // so icons draw on top; removed entirely when there is nothing to cover.
 + (void)frostedBackgroundUpdate:(YTInlinePlayerBarContainerView *)view buttons:(NSArray<UIView *> *)buttons {
-    UIView *background = [view viewWithTag:YMFrostedBackgroundTag];
-    if (buttons.count == 0) {
-        [background removeFromSuperview];
-        return;
-    }
-
     CGRect unionFrame = CGRectNull;
     for (UIView *btn in buttons) {
         unionFrame = CGRectIsNull(unionFrame) ? btn.frame : CGRectUnion(unionFrame, btn.frame);
     }
-    unionFrame = CGRectInset(unionFrame, 0, 0);
-
-    if (!background) {
-        background = [[UIView alloc] initWithFrame:unionFrame];
-        background.tag = YMFrostedBackgroundTag;
-        background.userInteractionEnabled = NO; // taps fall through to the player
-        background.clipsToBounds = YES;
-        [self maybeApplyFrostedGlass:nil toView:background];
-        // The blur/overlay layers must track the pill's frame on every relayout.
-        for (UIView *sub in background.subviews) {
-            sub.frame = background.bounds;
-            sub.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        }
-        background.layer.cornerRadius = CGRectGetHeight(unionFrame) / 2.0;
-        [view insertSubview:background belowSubview:buttons.firstObject];
-    } else {
-        background.frame = unionFrame;
-        background.layer.cornerRadius = CGRectGetHeight(unionFrame) / 2.0;
-    }
-    background.alpha = ((UIView *)buttons.firstObject).alpha;
+    YMOverlayUpdateFrostedBackground(view, unionFrame, buttons.firstObject);
 }
 
 // Unhides and re-icons bottom-row buttons after YouTube hides the bar's icons.
@@ -400,11 +469,9 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
 - (void)layoutSubviews {
     %orig;
     YouModApplyPrevNextReplacement(self);
-    NSArray<YMOverlayButtonSpec *> *allRegistered = YMRegisteredOverlayButtons();
-    NSMutableArray<YMOverlayButtonSpec *> *specs = [NSMutableArray array];
-    for (YMOverlayButtonSpec *spec in YMOrderedOverlayButtons()) {
-        if (!YMIsOverlayButtonBottom(spec.identifier)) [specs addObject:spec];
-    }
+    YMOverlayLayoutSnapshot *snapshot = YMOverlayCurrentSnapshot();
+    NSArray<YMOverlayButtonSpec *> *allRegistered = snapshot.registered;
+    NSArray<YMOverlayButtonSpec *> *specs = snapshot.top;
 
     if (specs.count == 0) {
         for (YMOverlayButtonSpec *spec in allRegistered) {
@@ -414,12 +481,8 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
         return;
     }
 
-    NSMutableSet<NSNumber *> *activeTags = [NSMutableSet set];
-    for (YMOverlayButtonSpec *spec in specs) {
-        [activeTags addObject:@(spec.viewTag)];
-    }
     for (YMOverlayButtonSpec *spec in allRegistered) {
-        if (![activeTags containsObject:@(spec.viewTag)]) {
+        if (![snapshot.topMembers containsObject:spec]) {
             UIView *btn = [self viewWithTag:spec.viewTag];
             if (btn) [btn removeFromSuperview];
         }
@@ -568,11 +631,9 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
 - (void)layoutSubviews {
     %orig;
     if (![self._viewControllerForAncestor isKindOfClass:%c(YTMainAppVideoPlayerOverlayViewController)]) return;
-    NSArray<YMOverlayButtonSpec *> *allRegistered = YMRegisteredOverlayButtons();
-    NSMutableArray<YMOverlayButtonSpec *> *specs = [NSMutableArray array];
-    for (YMOverlayButtonSpec *spec in YMOrderedOverlayButtons()) {
-        if (YMIsOverlayButtonBottom(spec.identifier)) [specs addObject:spec];
-    }
+    YMOverlayLayoutSnapshot *snapshot = YMOverlayCurrentSnapshot();
+    NSArray<YMOverlayButtonSpec *> *allRegistered = snapshot.registered;
+    NSArray<YMOverlayButtonSpec *> *specs = snapshot.bottom;
     if (specs.count == 0) {
         for (YMOverlayButtonSpec *spec in allRegistered) {
             UIView *btn = [self viewWithTag:spec.viewTag];
@@ -586,11 +647,9 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
     if (button == nil) button = [[self enterExitFullscreenButton] valueForKey:@"_enterExitFullscreenButton"];
     BOOL hasAnchor = button && button.window && !CGRectIsEmpty(button.bounds);
     if (!hasAnchor) return;
-    NSMutableSet<NSNumber *> *activeTags = [NSMutableSet set];
-    for (YMOverlayButtonSpec *spec in specs) [activeTags addObject:@(spec.viewTag)];
     // Remove stale buttons — all of them when the anchor is unavailable.
     for (YMOverlayButtonSpec *spec in allRegistered) {
-        if (![activeTags containsObject:@(spec.viewTag)]) {
+        if (![snapshot.bottomMembers containsObject:spec]) {
             UIView *btn = [self viewWithTag:spec.viewTag];
             if (btn) [btn removeFromSuperview];
         }
@@ -604,7 +663,8 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
     CGFloat trailingCenterX = CGRectGetMidX(exitFrame);
     CGFloat rowTop = CGRectGetMinY(exitFrame) - YMOverlayButtonSize;
     CGFloat prevHalfWidth = 0;
-    NSMutableArray<UIView *> *laidOutButtons = [NSMutableArray array];
+    CGRect unionFrame = CGRectNull;
+    UIView *firstButton = nil;
 
     for (YMOverlayButtonSpec *spec in specs) {
         BOOL isHiddenOnLive = isLive && ([spec.identifier isEqualToString:@"sponsorblock.toggle"] ||
@@ -628,11 +688,12 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
         trailingCenterX = centerX;
         prevHalfWidth = width / 2.0;
         [self bringSubviewToFront:btn];
-        [laidOutButtons addObject:btn];
+        if (!firstButton) firstButton = btn;
+        unionFrame = CGRectIsNull(unionFrame) ? btn.frame : CGRectUnion(unionFrame, btn.frame);
     }
 
     // Wrap the whole bottom row in one frosted-glass pill.
-    [YMOverlayHelpers frostedBackgroundUpdate:self buttons:laidOutButtons];
+    YMOverlayUpdateFrostedBackground(self, unionFrame, firstButton);
 }
 - (void)setPeekableViewVisible:(BOOL)visible {
     %orig;
@@ -898,8 +959,7 @@ BOOL isLivePlayback(YTPlayerViewController *player) {
     sleep.displayName = LOC(@"SLEEP_TIMER");
     sleep.sortOrder = 900;
     sleep.isVisible = ^BOOL(YTPlayerViewController *player) {
-        NSInteger sleepEntry = INTFORVAL(SleepTimerEntry);
-        return (sleepEntry == 2 || sleepEntry == 3) && YMIsOverlayButtonEnabled(@"sleep.timer"); // overlay / both
+        return YMOverlayCurrentSnapshot().sleepEntryInOverlay && YMIsOverlayButtonEnabled(@"sleep.timer");
     };
     sleep.onTap = ^(YTPlayerViewController *player, YTQTMButton *button) {
         YMSleepTimerPresentPicker(button);

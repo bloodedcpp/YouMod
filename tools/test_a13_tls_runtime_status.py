@@ -222,7 +222,7 @@ def main():
     if not enum_match:
         parser.error('Install-state enum not found in A13TLSSplitter.x')
     start = source.index('static bool YMA13TLSMethodMatches(')
-    end = source.index('%ctor', start)
+    end = source.index('static bool YMDPILabAddBinding(', start)
     metrics = (root / 'Files/Headers/YMA13TLSTaskMetrics.h').read_text(encoding='utf-8')
     abi_start = metrics.index('static bool YMA13TLSTaskGetterABI(')
     abi_end = metrics.index('/* Count completion/errors', abi_start)

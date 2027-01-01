@@ -11,6 +11,12 @@
 static NSSet<NSString *> *ymBlocklist = nil; // lowercase handles, with "@"
 static NSSet<NSString *> *ymWarnlist = nil;
 static NSMutableDictionary<NSString *, NSString *> *ymVideoHandles = nil; // videoID -> handle
+static NSMutableOrderedSet<NSString *> *ymVideoHandleOrder; // FIFO, guarded by ymVideoHandles
+static const NSUInteger YMAiSListVideoLimit = 20000;
+static const NSUInteger YMAiSListEvictionBatch = 256;
+static dispatch_queue_t ymHandleWriteQueue;
+static dispatch_source_t ymHandleWriteTimer;
+static NSString *ymVideoHandlesPath;
 static NSMutableSet<NSString *> *ymPendingVideos = nil;
 static NSURLSession *ymAiSession = nil;
 
@@ -23,11 +29,62 @@ static NSString *ymAiSListFile(NSString *name) {
 static void ymPrepareAiSList(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        ymVideoHandles = [NSMutableDictionary dictionaryWithContentsOfFile:ymAiSListFile(@"AiSListVideos.plist")] ?: [NSMutableDictionary dictionary];
-        if (ymVideoHandles.count > 20000) [ymVideoHandles removeAllObjects];
+        ymVideoHandlesPath = ymAiSListFile(@"AiSListVideos.plist");
+        ymVideoHandles = [NSMutableDictionary dictionaryWithContentsOfFile:ymVideoHandlesPath] ?: [NSMutableDictionary dictionary];
+        if (ymVideoHandles.count > YMAiSListVideoLimit) [ymVideoHandles removeAllObjects];
+        ymVideoHandleOrder = [NSMutableOrderedSet orderedSetWithArray:ymVideoHandles.allKeys];
+        dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        ymHandleWriteQueue = dispatch_queue_create("com.youmod.aislist.handles-write", attributes);
         ymPendingVideos = [NSMutableSet set];
         ymAiSession = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
     });
+}
+
+static NSString *ymCachedHandle(NSString *videoID) {
+    @synchronized (ymVideoHandles) {
+        return ymVideoHandles[videoID];
+    }
+}
+
+// Only the background queue touches the timer or serializes/writes a snapshot.
+// Re-arming one timer coalesces bursts without allocating a delayed block per
+// lookup. The shared dictionary is locked only for its shallow snapshot copy.
+static void ymScheduleHandleWrite(void) {
+    dispatch_async(ymHandleWriteQueue, ^{
+        if (!ymHandleWriteTimer) {
+            ymHandleWriteTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ymHandleWriteQueue);
+            dispatch_source_set_timer(ymHandleWriteTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            dispatch_source_set_event_handler(ymHandleWriteTimer, ^{
+                dispatch_source_set_timer(ymHandleWriteTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+                NSDictionary *snapshot;
+                @synchronized (ymVideoHandles) { snapshot = [ymVideoHandles copy]; }
+                [snapshot writeToFile:ymVideoHandlesPath atomically:YES];
+            });
+            dispatch_resume(ymHandleWriteTimer);
+        }
+        dispatch_source_set_timer(ymHandleWriteTimer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                                  DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
+    });
+}
+
+static void ymCacheHandle(NSString *videoID, NSString *handle) {
+    if (!videoID.length || !handle.length) return;
+    NSString *normalized = handle.lowercaseString;
+    @synchronized (ymVideoHandles) {
+        if ([ymVideoHandles[videoID] isEqualToString:normalized]) return;
+        if (!ymVideoHandles[videoID]) {
+            if (ymVideoHandles.count >= YMAiSListVideoLimit) {
+                // Batched FIFO eviction amortizes the ordered-set compaction.
+                NSUInteger count = MIN(YMAiSListEvictionBatch, ymVideoHandleOrder.count);
+                for (NSUInteger i = 0; i < count; ++i)
+                    [ymVideoHandles removeObjectForKey:[ymVideoHandleOrder objectAtIndex:i]];
+                [ymVideoHandleOrder removeObjectsInRange:NSMakeRange(0, count)];
+            }
+            [ymVideoHandleOrder addObject:videoID];
+        }
+        ymVideoHandles[videoID] = normalized;
+    }
+    ymScheduleHandleWrite();
 }
 
 static NSSet<NSString *> *ymParseAiSList(NSString *text) {
@@ -131,7 +188,7 @@ static void ymLookUpHandle(NSString *videoID, dispatch_group_t group) {
     ymFetchHandle(videoID, ^(NSString *handle) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [ymPendingVideos removeObject:videoID];
-            if (handle) ymVideoHandles[videoID] = handle.lowercaseString;
+            if (handle) ymCacheHandle(videoID, handle);
             dispatch_group_leave(group);
         });
     });
@@ -190,8 +247,9 @@ static BOOL ymIsAiElement(YTIElementRenderer *elementRenderer, NSArray<NSSet *> 
         }
         return NO;
     }
-    if (!ymVideoHandles[videoID] && ![ymPendingVideos containsObject:videoID]) [unknown addObject:videoID];
-    if (!ymIsListed(ymVideoHandles[videoID], lists)) return NO;
+    NSString *cachedHandle = ymCachedHandle(videoID);
+    if (!cachedHandle && ![ymPendingVideos containsObject:videoID]) [unknown addObject:videoID];
+    if (!ymIsListed(cachedHandle, lists)) return NO;
     [hidden addObject:videoID];
     return YES;
 }
@@ -243,9 +301,8 @@ NSArray *YouModFilterAiSList(YTInnerTubeCollectionViewController *controller, NS
         dispatch_group_t group = dispatch_group_create();
         for (NSString *videoID in unknown) ymLookUpHandle(videoID, group);
         dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-            [ymVideoHandles writeToFile:ymAiSListFile(@"AiSListVideos.plist") atomically:YES];
             for (NSString *videoID in unknown) {
-                if (!ymIsListed(ymVideoHandles[videoID], lists)) continue;
+                if (!ymIsListed(ymCachedHandle(videoID), lists)) continue;
                 [weakController displaySectionsWithReloadingSectionControllerByRenderer:nil];
                 break;
             }

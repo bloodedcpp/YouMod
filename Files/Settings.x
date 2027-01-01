@@ -1,5 +1,6 @@
 #import "Headers.h"
 #import "Headers/YMA13TLSDiagnostics.h"
+#import "Headers/YMDPILabPreferences.h"
 
 #define TweakName @"YouMod"
 
@@ -112,6 +113,78 @@ static NSArray<YMSettingsItem *> *YMTabBarItems(void) {
     ];
 }
 
+static void YMDPILabPresentDiagnostics(UIViewController *vc) {
+    NSString *report = YMA13TLSDiagnosticDetails();
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:YMA13TLSDiagnosticSummary()
+        message:report preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Copy diagnostics" style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) {
+            UIPasteboard.generalPasteboard.string = report;
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:alert animated:YES completion:nil];
+}
+
+static NSArray<YMSettingsItem *> *YMDPILabSettingsItems(void) {
+    NSArray *ttls = @[@"1",@"2",@"3",@"4",@"5",@"6",@"7",@"8"];
+    return @[
+        YMHeader(@"DPI LAB (EXPERIMENTAL)"),
+        YMPicker(@"Preset (Restart)",
+            @"All settings below apply after a full app restart. Off installs no socket hooks or listeners. Saved legacy Split settings do not enable DPI Lab. TTL disorder is an experiment; packet boundaries and retransmit behavior require device testing.",
+            YMDPILabPresetKey, (@[@"0: Off (Zero Overhead)",
+                @"1: Wi-Fi Rostelecom - Aggressive", @"2: LTE MegaFon - Safe Sweep",
+                @"3: Extreme Salad", @"4: Split+TLS Only", @"5: QUIC Decoy",
+                @"Legacy TCP+NODELAY", @"Legacy TLS Record 2x", @"Custom"]), 0),
+        YMToggle(@"Disable Envoy QUIC (Restart)",
+            @"Independent of DPI Lab. Enable for TCP tests. Disable for QUIC Decoy. Installs the two confirmed getters before engine creation; other transports may still use HTTP/3.", A13EnvoyQUICOffEnabled),
+        YMToggle(@"Apply to youtubei.googleapis.com (Restart)",
+            @"Default OFF. Exact API hostname only. Loopback policy; legacy modes retain their original allowlist for A/B comparison.", YMDPILabAPIKey),
+        YMPicker(@"Other YT domains (Restart)",
+            @"Loopback: youtube.com, ytimg.com, youtu.be, ggpht.com, with a suffix label boundary. Light uses TLS records and TCP split without TTL or delays.",
+            YMDPILabOtherKey, (@[@"Same as media", @"Light (TLSRec/Split only)", @"Bypass"]), 1),
+        YMToggle(@"Auto-Rotator (Restart)",
+            @"Default OFF. Media only. Rotate after two failures; learn only after more than 64 KB received. Keep successes separately for Wi-Fi/Cellular until reset; path changes reset failure streaks and reject old-path feedback.", YMDPILabRotatorKey),
+        YMAction(@"Reset learned strategy", @"Clear in-memory strategy results for new connections. No restart needed.", ^(UIViewController *vc) {
+            (void)vc; YMDPILabResetLearnedStrategies();
+            YouModShowPill(@"DPI Lab learned strategies reset", YES);
+        }),
+        YMToggle(@"Enable Network Diagnostics (Restart)",
+            @"Manual baseline capture in Off. Diagnostics are always enabled while a DPI Lab preset is active. Memory only; no disk log. Off plus this switch OFF installs no HAM/completion hooks.", YMDPILabDiagnosticsKey),
+        YMAction(@"Network diagnostics V2", @"In-memory status, counters, last connections and HAM errors. Includes Copy diagnostics.", ^(UIViewController *vc) {
+            YMDPILabPresentDiagnostics(vc);
+        }),
+        YMHeader(@"Custom TCP pipeline (Restart)"),
+        YMPicker(@"TLS Record Fragmentation", @"Custom only. Preserve handshake bytes and original record versions.",
+            YMDPILabTLSRecKey, (@[@"Off",@"Suffix-2",@"1+s",@"5+s",@"Multi-3",@"Multi-5",@"Multi-8"]), 1),
+        YMPicker(@"TCP Split", @"Custom only. Async pauses run on the proxy worker. TCP can coalesce writes.",
+            YMDPILabSplitKey, (@[@"Off",@"Split 1",@"Split 2",@"Split Suffix",@"Split End",@"Multi-Split count",@"Multi-Split SNI step"]), 3),
+        YMPicker(@"Multi-Split count", @"Custom count mode.", YMDPILabCountKey, (@[@"3",@"4",@"6",@"8",@"10",@"12"]), 1),
+        YMPicker(@"SNI step (bytes)", @"Custom step mode; bounded to the SNI area.", YMDPILabStepKey,
+            (@[@"1",@"2",@"3",@"4",@"5",@"6",@"7",@"8",@"9",@"10",@"11",@"12",@"13",@"14",@"15",@"16"]), 1),
+        YMPicker(@"Async split pause (ms)", @"Custom only; no pauses after ClientHello.", YMDPILabPauseKey,
+            (@[@"0",@"5",@"10",@"15",@"20",@"30",@"50",@"100"]), 0),
+        YMToggle(@"TTL Drop-Disorder", @"Custom only. Low TTL for the head, async drain, verified restore before the tail. Restore failure closes upstream.", YMDPILabDisorderKey),
+        YMPicker(@"Disorder split point", @"Custom only. 1+suffix also splits the low-TTL head after its first byte.",
+            YMDPILabPointKey, (@[@"1 byte",@"2 bytes",@"Before SNI",@"Mid-suffix",@"1+suffix"]), 3),
+        YMPicker(@"TCP drop TTL / IPv6 hops", @"Custom only. A low value may still reach a nearby server; experiment per network.", YMDPILabTTLKey, ttls, 0),
+        YMPicker(@"Drain pause (ms)", @"Custom only. A timer cannot prove when a radio transmits a queued packet.",
+            YMDPILabDrainKey, (@[@"10",@"20",@"25",@"30",@"40",@"80",@"120"]), 1),
+        YMPicker(@"Fast Retransmit Tail Split", @"Custom only. Separate tail writes attempt dup-ACKs; retransmission is controlled by XNU.",
+            YMDPILabFastTailKey, (@[@"Off",@"3 spaced chunks",@"4 spaced chunks"]), 0),
+        YMToggle(@"Generic split without visible SNI",
+            @"Custom only, default OFF. Permit generic split for structurally valid ClientHello without usable SNI/ECH. No domain attribution is possible.", YMDPILabGenericKey),
+        YMHeader(@"Custom QUIC UDP Decoy (Restart)"),
+        YMPicker(@"QUIC UDP Decoy", @"Custom only; Disable Envoy QUIC must be OFF. Only sendto/sendmsg in image 0 are observed. A zero counter means the route is unconfirmed.",
+            YMDPILabUDPKey, (@[@"Off",@"RFC 9001 Initial",@"Raw/Dummy Decoy"]), 0),
+        YMPicker(@"UDP drop TTL / IPv6 hops", @"Custom only.", YMDPILabUDPTTLKey, ttls, 1),
+        YMPicker(@"UDP repeat", @"Once per bounded socket/DCID cache entry.", YMDPILabUDPRepeatKey, (@[@"1",@"2",@"3"]), 0),
+        YMPicker(@"UDP synchronous micro-delay (ms)", @"Custom only. First matching Initial only. Requested sleep is at most 10 ms; serialized UDP hooks also spend time on locking and packet generation. Use 0 for the baseline.",
+            YMDPILabUDPPauseKey, (@[@"0",@"2",@"5",@"10"]), 0),
+        YMPicker(@"UDP decoy SNI", @"Custom only. Packet is discarded by low TTL when the route is longer than the selected hop limit.",
+            YMDPILabUDPSNIKey, (@[@"www.google.com",@"ya.ru",@"ozon.ru",@"max.ru"]), 0),
+    ];
+}
+
 // "Preferences" sub-page items (import/export/cache + update/cache toggles).
 // Shared by the search registration and the home row.
 static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
@@ -187,19 +260,13 @@ static NSArray<YMSettingsItem *> *YMPreferencesItems(void) {
         YMToggle(@"Block Telemetry (Experimental)",
                  @"Optional network fallback, default OFF; restart after changing. New foreground sessions only. Shared/existing sessions and Cronet/internal networking may bypass this filter.",
                  A13TelemetryBlockEnabled),
-        YMToggle(@"Disable Envoy QUIC (Experimental)",
-                 @"Default OFF. Disable QUIC before the Hamplayer Envoy engine is created. Restart after changing. Other stacks may still use HTTP/3.",
-                 A13EnvoyQUICOffEnabled),
-        YMTextSegment(@"ClientHello Split (Experimental, Restart)",
-                      A13ClientHelloSplitMode, (@[@"TCP+NODELAY", @"TLS Record", @"Off", @"TCP+TLS"]), 2),
+        YMNavAction(@"DPI Lab (Experimental)", @"Presets, Loopback Engine, legacy A/B modes and QUIC experiments. Default Off. Restart after changing settings.", ^(UIViewController *vc) {
+            YMPushOntoHost(YMNewSubSettings(@"DPI Lab (Experimental)", YMDPILabSettingsItems()), vc);
+        }),
         YMAction(@"Network diagnostics",
-                 @"Tap for current hook status, ClientHello counters and observed HAM transport bytes. Memory only; restarts clear counters.",
+                 @"Tap for hook status, counters, last 4 SNI/split offsets and first-send results, plus latest HAM errors. Memory only; cleared on restart.",
                  ^(UIViewController *vc) {
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:YMA13TLSDiagnosticSummary()
-                                                                          message:YMA13TLSDiagnosticDetails()
-                                                                   preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-            [vc presentViewController:alert animated:YES completion:nil];
+            YMDPILabPresentDiagnostics(vc);
         }),
         YMAction(@"Blocked telemetry requests",
                  @"Tap for this process's live count. Memory only; zero does not prove there is no telemetry.",

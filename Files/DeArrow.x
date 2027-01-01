@@ -24,10 +24,14 @@
 static NSMutableDictionary<NSString *, NSDictionary *> *ymDeArrowCache = nil;
 static NSCache<NSString *, UIImage *> *ymDeArrowImages = nil;
 static BOOL ymDeArrowCacheLoaded = NO;
+typedef void (^YMDeArrowBrandingCompletion)(NSNumber *time);
+static NSMutableDictionary<NSString *, NSMutableArray<YMDeArrowBrandingCompletion> *> *ymDeArrowBrandingPending;
+static NSMutableDictionary<NSString *, NSHashTable<ELMImageNode *> *> *ymDeArrowImagesPending;
 
 // Marks which video a node is currently displaying so late results are dropped
 // after cell reuse.
 static const void *kYMDeArrowNodeVideoID = &kYMDeArrowNodeVideoID;
+static const void *kYMDeArrowNodeBrandingID = &kYMDeArrowNodeBrandingID;
 
 static void ymPrepareDeArrowCaches(void) {
     static dispatch_once_t onceToken;
@@ -35,6 +39,10 @@ static void ymPrepareDeArrowCaches(void) {
         ymDeArrowCache = [NSMutableDictionary dictionary];
         // NSCache evicts automatically under memory pressure.
         ymDeArrowImages = [NSCache new];
+        ymDeArrowImages.countLimit = 96;
+        ymDeArrowImages.totalCostLimit = 24 * 1024 * 1024;
+        ymDeArrowBrandingPending = [NSMutableDictionary dictionary];
+        ymDeArrowImagesPending = [NSMutableDictionary dictionary];
     });
 }
 
@@ -64,8 +72,22 @@ static void ymPrepareDeArrowCaches(void) {
         return;
     }
 
+    // The cache and download hooks can both ask for the same node before branding returns.
+    @synchronized (node) {
+        if ([objc_getAssociatedObject(node, kYMDeArrowNodeBrandingID) isEqualToString:videoID]) return;
+        objc_setAssociatedObject(node, kYMDeArrowNodeBrandingID, videoID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+    __weak ELMImageNode *weakNode = node;
     [self fetchBrandingForVideoID:videoID completion:^(NSNumber *time) {
-        if (time) [self loadImageForVideoID:videoID time:time.doubleValue node:node];
+        ELMImageNode *target = weakNode;
+        @synchronized (target) {
+            if ([objc_getAssociatedObject(target, kYMDeArrowNodeBrandingID) isEqualToString:videoID]) {
+                objc_setAssociatedObject(target, kYMDeArrowNodeBrandingID, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            }
+        }
+        if (time && target && [objc_getAssociatedObject(target, kYMDeArrowNodeVideoID) isEqualToString:videoID]) {
+            [self loadImageForVideoID:videoID time:time.doubleValue node:target];
+        }
     }];
 }
 
@@ -146,6 +168,30 @@ static void ymPrepareDeArrowCaches(void) {
 }
 
 + (void)fetchBrandingForVideoID:(NSString *)videoID completion:(void (^)(NSNumber *time))completion {
+    ymPrepareDeArrowCaches();
+    NSNumber *cachedTime;
+    BOOL cached = NO;
+    @synchronized (ymDeArrowCache) {
+        // Close the cache-miss/request-registration race for concurrent callers.
+        NSDictionary *entry = ymDeArrowCache[videoID];
+        cached = entry && [entry[@"expires"] doubleValue] > NSDate.date.timeIntervalSince1970;
+        if (cached) {
+            cachedTime = entry[@"time"];
+        } else {
+            NSMutableArray *waiting = ymDeArrowBrandingPending[videoID];
+            if (waiting) {
+                if (completion) [waiting addObject:[completion copy]];
+                return;
+            }
+            waiting = [NSMutableArray array];
+            if (completion) [waiting addObject:[completion copy]];
+            ymDeArrowBrandingPending[videoID] = waiting;
+        }
+    }
+    if (cached) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(cachedTime); });
+        return;
+    }
     NSString *urlStr = [NSString stringWithFormat:@"https://sponsor.ajay.app/api/branding?videoID=%@", videoID];
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:urlStr] completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSDictionary *entry = nil;
@@ -167,13 +213,14 @@ static void ymPrepareDeArrowCaches(void) {
             // Other failures are not cached so the lookup retries later.
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (entry) {
-                @synchronized (ymDeArrowCache) {
-                    ymDeArrowCache[videoID] = entry;
-                }
-                [self scheduleCacheSave];
+            NSArray *waiting;
+            @synchronized (ymDeArrowCache) {
+                if (entry) ymDeArrowCache[videoID] = entry;
+                waiting = [ymDeArrowBrandingPending[videoID] copy];
+                [ymDeArrowBrandingPending removeObjectForKey:videoID];
             }
-            if (completion) completion(entry[@"time"]);
+            if (entry) [self scheduleCacheSave];
+            for (YMDeArrowBrandingCompletion callback in waiting) callback(entry[@"time"]);
         });
     }];
     [task resume];
@@ -182,19 +229,50 @@ static void ymPrepareDeArrowCaches(void) {
 #pragma mark - Frame image
 
 + (void)loadImageForVideoID:(NSString *)videoID time:(double)time node:(ELMImageNode *)node {
+    if (!node) return;
+    ymPrepareDeArrowCaches();
     NSURLComponents *url = [NSURLComponents componentsWithString:@"https://dearrow-thumb.ajay.app/api/v1/getThumbnail"];
     url.queryItems = @[
         [NSURLQueryItem queryItemWithName:@"videoID" value:videoID],
         [NSURLQueryItem queryItemWithName:@"time" value:[NSString stringWithFormat:@"%.3f", time]],
     ];
+    // Match the image cache's per-video identity, even if metadata is refreshed.
+    NSString *requestKey = videoID;
+    UIImage *cachedImage;
+    @synchronized (ymDeArrowCache) {
+        cachedImage = [ymDeArrowImages objectForKey:videoID];
+        if (!cachedImage) {
+            NSHashTable *waiting = ymDeArrowImagesPending[requestKey];
+            if (waiting) {
+                [waiting addObject:node];
+                return;
+            }
+            waiting = [NSHashTable weakObjectsHashTable];
+            [waiting addObject:node];
+            ymDeArrowImagesPending[requestKey] = waiting;
+        }
+    }
+    if (cachedImage) { [self applyImage:cachedImage toNode:node videoID:videoID]; return; }
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url.URL completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         UIImage *image = nil;
         if (!error && data.length > 0 && ((NSHTTPURLResponse *)response).statusCode == 200) {
             image = [UIImage imageWithData:data];
         }
-        if (!image) return;
-        [ymDeArrowImages setObject:image forKey:videoID];
-        [self applyImage:image toNode:node videoID:videoID];
+        CGImageRef cgImage = image.CGImage;
+        NSUInteger cost = cgImage ? CGImageGetBytesPerRow(cgImage) * CGImageGetHeight(cgImage)
+                                  : (NSUInteger)(image.size.width * image.scale * image.size.height * image.scale * 4);
+        NSArray *waiting;
+        @synchronized (ymDeArrowCache) {
+            if (image) {
+                [ymDeArrowImages setObject:image forKey:videoID cost:cost];
+            }
+            waiting = ymDeArrowImagesPending[requestKey].allObjects;
+            [ymDeArrowImagesPending removeObjectForKey:requestKey];
+        }
+        // Remove the inflight marker on every outcome, including failures.
+        if (image) {
+            for (ELMImageNode *target in waiting) [self applyImage:image toNode:target videoID:videoID];
+        }
     }];
     [task resume];
 }

@@ -12,6 +12,43 @@ static const CGFloat SBSegmentEndGuardSeconds = 0.5;
 // The skip banner is delayed so the seek completes first; otherwise the next time-change callback dismisses it.
 static const NSTimeInterval SBSkipNotificationDelaySeconds = 0.3;
 
+// One immutable category snapshot per settings generation, shared by playback callbacks.
+static NSDictionary<NSString *, NSArray *> *sbCategoryDefaults;
+static NSUInteger sbCategoryDefaultsGeneration;
+
+static NSDictionary<NSString *, NSArray *> *sbCategoryDefaultsSnapshot(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
+                                                         object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            @synchronized ([SBSegment class]) {
+                sbCategoryDefaults = nil;
+                sbCategoryDefaultsGeneration++;
+            }
+        }];
+    });
+    for (;;) {
+        NSUInteger generation;
+        @synchronized ([SBSegment class]) {
+            if (sbCategoryDefaults) return sbCategoryDefaults;
+            generation = sbCategoryDefaultsGeneration;
+        }
+        // Never hold our lock while entering NSUserDefaults/notification internals.
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+        for (NSString *category in sbAllCategories()) {
+            NSNumber *action = @([defaults integerForKey:SB_ACTION_KEY(category)]);
+            UIColor *color = SBColorFromHex([defaults stringForKey:SB_COLOR_KEY(category)]);
+            snapshot[category] = @[action, color];
+        }
+        NSDictionary *immutable = [snapshot copy];
+        @synchronized ([SBSegment class]) {
+            if (!sbCategoryDefaults && generation == sbCategoryDefaultsGeneration) sbCategoryDefaults = immutable;
+            if (sbCategoryDefaults) return sbCategoryDefaults;
+        }
+    }
+}
+
 @implementation SBPassthroughView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
@@ -185,8 +222,9 @@ static id sbOrientationObserver = nil;
 // Categories whose configured action isn't "disable", in the shared category order.
 + (NSArray<NSString *> *)enabledCategories {
     NSMutableArray *enabled = [NSMutableArray array];
+    NSDictionary *settings = sbCategoryDefaultsSnapshot();
     for (NSString *cat in sbAllCategories()) {
-        NSInteger action = [[NSUserDefaults standardUserDefaults] integerForKey:SB_ACTION_KEY(cat)];
+        NSInteger action = [settings[cat][0] integerValue];
         if (action != SBSegmentActionDisable) {
             [enabled addObject:cat];
         }
@@ -246,13 +284,16 @@ UIView *sbGetNotificationParent(void) {
     return sbOverlayWindow.rootViewController.view;
 }
 
+static const NSUInteger SBSegmentCacheLimit = 256;
 static NSMutableDictionary<NSString *, NSArray<SBSegment *> *> *sbSegmentCache;
+static NSMutableOrderedSet<NSString *> *sbSegmentCacheOrder;
 
 // Drops the cached segments for a video (e.g. after a vote changed server-side data) so the next activation refetches.
 void sbInvalidateSegmentCache(NSString *videoID) {
     if (!videoID) return;
     @synchronized(sbSegmentCache) {
         [sbSegmentCache removeObjectForKey:videoID];
+        [sbSegmentCacheOrder removeObject:videoID];
     }
 }
 
@@ -293,12 +334,11 @@ UIColor *SBColorFromHex(NSString *hexString) {
 }
 
 - (SBSegmentAction)configuredAction {
-    return (SBSegmentAction)[[NSUserDefaults standardUserDefaults] integerForKey:SB_ACTION_KEY(self.category)];
+    return (SBSegmentAction)[sbCategoryDefaultsSnapshot()[self.category ?: @""][0] integerValue];
 }
 
 - (UIColor *)segmentColor {
-    NSString *hex = [[NSUserDefaults standardUserDefaults] stringForKey:SB_COLOR_KEY(self.category)];
-    return SBColorFromHex(hex);
+    return sbCategoryDefaultsSnapshot()[self.category ?: @""][1] ?: [UIColor whiteColor];
 }
 
 @end
@@ -313,12 +353,11 @@ UIColor *SBColorFromHex(NSString *hexString) {
         return;
     }
 
-    @synchronized(sbSegmentCache) {
-        NSArray *cached = sbSegmentCache[videoID];
-        if (cached) {
-            if (completion) completion(cached);
-            return;
-        }
+    NSArray *cached;
+    @synchronized(sbSegmentCache) { cached = sbSegmentCache[videoID]; }
+    if (cached) {
+        if (completion) completion(cached);
+        return;
     }
 
     NSArray *categories = [YMSBHelpers enabledCategories];
@@ -360,7 +399,15 @@ UIColor *SBColorFromHex(NSString *hexString) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             @synchronized(sbSegmentCache) {
-                sbSegmentCache[videoID] = segments;
+                if (!sbSegmentCache[videoID]) {
+                    while (sbSegmentCache.count >= SBSegmentCacheLimit) {
+                        NSString *oldest = sbSegmentCacheOrder.firstObject;
+                        [sbSegmentCache removeObjectForKey:oldest];
+                        [sbSegmentCacheOrder removeObjectAtIndex:0];
+                    }
+                    [sbSegmentCacheOrder addObject:videoID];
+                }
+                sbSegmentCache[videoID] = [segments copy];
             }
             if (completion) completion(segments);
         });
@@ -703,6 +750,7 @@ UIColor *SBColorFromHex(NSString *hexString) {
 
 %ctor {
     sbSegmentCache = [NSMutableDictionary dictionary];
+    sbSegmentCacheOrder = [NSMutableOrderedSet orderedSet];
     %init;
     YMOverlayButtonSpec *toggle = [[YMOverlayButtonSpec alloc] init];
     toggle.identifier = @"sponsorblock.toggle";

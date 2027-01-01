@@ -357,7 +357,8 @@ def audit_ipa(path):
         assert size > 0 and offset >= linkedit[5]
         assert offset + size <= linkedit[5] + linkedit[6]
         assert offset - linkedit[5] + size <= linkedit[4]
-    targets = {name: [] for name in ("send", "sendto", "sendmsg", "write", "writev")}
+    targets = {name: [] for name in ("send", "sendto", "sendmsg", "write", "writev",
+                                   "connect", "getpeername", "close$NOCANCEL")}
     for section in gots:
         entries = section[3] // 8
         assert section[9] <= dysym[15] and entries <= dysym[15] - section[9]

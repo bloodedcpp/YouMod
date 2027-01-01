@@ -194,6 +194,36 @@ static NSTimeInterval ymPausedUntil;
 // videoID -> community title, or @"" when there is none.
 static NSMutableDictionary<NSString *, NSString *> *ymDeArrowTitles;
 static NSMutableSet<NSString *> *ymDeArrowRequested;
+static const NSUInteger YMTitleCacheLimit = 5000;
+static NSMutableOrderedSet<NSString *> *ymTitleVideoOrder;
+static NSMutableOrderedSet<NSString *> *ymTitleTextOrder;
+
+// All title maps use ymTranslations' lock. Evict sibling video state together,
+// and ignore results for videos which have left this bounded working set.
+static void ymRememberTitleVideoLocked(NSString *videoID) {
+    if ([ymTitleVideoOrder containsObject:videoID]) return;
+    while (ymTitleVideoOrder.count >= YMTitleCacheLimit) {
+        NSString *oldest = ymTitleVideoOrder.firstObject;
+        [ymOriginals removeObjectForKey:oldest];
+        [ymCandidates removeObjectForKey:oldest];
+        [ymRequested removeObject:oldest];
+        [ymDeArrowTitles removeObjectForKey:oldest];
+        [ymDeArrowRequested removeObject:oldest];
+        [ymTitleVideoOrder removeObjectAtIndex:0];
+    }
+    [ymTitleVideoOrder addObject:videoID];
+}
+
+static void ymRememberTitleTextLocked(NSString *text) {
+    if ([ymTitleTextOrder containsObject:text]) return;
+    while (ymTitleTextOrder.count >= YMTitleCacheLimit) {
+        NSString *oldest = ymTitleTextOrder.firstObject;
+        [ymTranslations removeObjectForKey:oldest];
+        [ymAmbiguous removeObject:oldest];
+        [ymTitleTextOrder removeObjectAtIndex:0];
+    }
+    [ymTitleTextOrder addObject:text];
+}
 
 static BOOL ymTitlesEnabled(void) {
     return IS_ENABLED(NoTranslatedTitles) || IS_ENABLED(DeArrowTitles);
@@ -211,6 +241,8 @@ static void ymPrepareTitleState(void) {
         ymNodes = [NSMapTable weakToStrongObjectsMapTable];
         ymDeArrowTitles = [NSMutableDictionary dictionary];
         ymDeArrowRequested = [NSMutableSet set];
+        ymTitleVideoOrder = [NSMutableOrderedSet orderedSet];
+        ymTitleTextOrder = [NSMutableOrderedSet orderedSet];
     });
 }
 
@@ -241,7 +273,12 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
     dispatch_once(&once, ^{
         NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:[self cachePath]];
         @synchronized (ymTranslations) {
-            if (disk.count < 5000) [ymOriginals addEntriesFromDictionary:disk];
+            if (disk.count <= YMTitleCacheLimit) {
+                for (NSString *videoID in disk) {
+                    ymRememberTitleVideoLocked(videoID);
+                    ymOriginals[videoID] = disk[videoID];
+                }
+            }
         }
     });
 }
@@ -289,6 +326,7 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
         for (NSString *videoID in found) {
             BOOL fetch = NO, known = NO;
             @synchronized (ymTranslations) {
+                ymRememberTitleVideoLocked(videoID);
                 if (!ymCandidates[videoID]) ymCandidates[videoID] = [NSMutableSet set];
                 [ymCandidates[videoID] unionSet:found[videoID]];
                 known = ymOriginals[videoID] != nil;
@@ -322,6 +360,7 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
         NSString *channel = [json isKindOfClass:NSDictionary.class] ? json[@"author_name"] : nil;
         if ([title isKindOfClass:NSString.class] && title.length && [channel isKindOfClass:NSString.class]) {
             @synchronized (ymTranslations) {
+                if (![ymTitleVideoOrder containsObject:videoID]) return;
                 ymOriginals[videoID] = @[title, channel];
             }
             [self scheduleSave];
@@ -340,6 +379,7 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
 + (void)fetchDeArrowTitle:(NSString *)videoID {
     if (!IS_ENABLED(DeArrowTitles)) return;
     @synchronized (ymTranslations) {
+        if (![ymTitleVideoOrder containsObject:videoID]) return;
         if ([ymDeArrowRequested containsObject:videoID]) return;
         [ymDeArrowRequested addObject:videoID];
     }
@@ -351,6 +391,7 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
         NSDictionary *json = (!error && status == 200) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSString *title = ymPickDeArrowTitle([json isKindOfClass:NSDictionary.class] ? json[videoID] : nil);
         @synchronized (ymTranslations) {
+            if (![ymTitleVideoOrder containsObject:videoID]) return;
             ymDeArrowTitles[videoID] = title;
         }
         dispatch_async(ymQueue, ^{ [self resolve:videoID]; });
@@ -378,7 +419,9 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
         }
         if (community.length) title = community;
         else if (!IS_ENABLED(NoTranslatedTitles)) return;
-        if (!shown || [shown isEqualToString:title] || [ymAmbiguous containsObject:shown]) return;
+        if (!shown || [shown isEqualToString:title]) return;
+        ymRememberTitleTextLocked(shown);
+        if ([ymAmbiguous containsObject:shown]) return;
         NSString *existing = ymTranslations[shown];
         if (existing) {
             if (![existing isEqualToString:title]) {
@@ -416,6 +459,14 @@ static NSString *ymPickDeArrowTitle(NSDictionary *branding) {
     @synchronized (ymTranslations) {
         NSString *original = ymTranslations[string];
         if (!original) {
+            // Weak keys alone do not bound a long-lived, retained feed tree.
+            if (![ymNodes objectForKey:node]) {
+                while (ymNodes.count >= YMTitleCacheLimit) {
+                    id oldest = ymNodes.keyEnumerator.nextObject;
+                    if (!oldest) break;
+                    [ymNodes removeObjectForKey:oldest];
+                }
+            }
             [ymNodes setObject:[string copy] forKey:node];
             return text;
         }

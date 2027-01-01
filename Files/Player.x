@@ -7,6 +7,43 @@ typedef MPRemoteCommandHandlerStatus (^YouModRemoteCommandHandler)(MPRemoteComma
 static _Atomic(int) gNetworkType = 0;
 extern BOOL sStartupVideoPlaying;
 
+// Keep formatter creation and notification-driven resets off the playback hot
+// path. The same lock protects use and reset even if a caller is off-main.
+static NSString *YouModEstimatedEndTimeString(NSDate *date, BOOL uses24Hours) {
+    static NSObject *lock;
+    static NSLocale *locale;
+    static NSDateFormatter *formatter12;
+    static NSDateFormatter *formatter24;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [NSObject new];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        for (NSNotificationName name in @[NSCurrentLocaleDidChangeNotification,
+                                           NSSystemTimeZoneDidChangeNotification,
+                                           UIApplicationSignificantTimeChangeNotification]) {
+            [center addObserverForName:name object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+                @synchronized (lock) {
+                    formatter12 = nil;
+                    formatter24 = nil;
+                    locale = nil;
+                }
+            }];
+        }
+    });
+    @synchronized (lock) {
+        NSDateFormatter *formatter = uses24Hours ? formatter24 : formatter12;
+        if (!formatter) {
+            if (!locale) locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+            formatter = [NSDateFormatter new];
+            formatter.locale = locale;
+            formatter.dateFormat = uses24Hours ? @"HH:mm" : @"h:mm a";
+            if (uses24Hours) formatter24 = formatter;
+            else formatter12 = formatter;
+        }
+        return [formatter stringFromDate:date];
+    }
+}
+
 @implementation YouModNetworkMonitor
 + (void)startMonitoring {
     static nw_path_monitor_t monitor;
@@ -553,10 +590,7 @@ static YTLabel *YouModPlayerBarDurationLabel(YTInlinePlayerBarContainerView *pla
 
     if (IS_ENABLED(ShowExtraTimeRemaining)) {
         NSDate *estimatedEndTime = [NSDate dateWithTimeIntervalSinceNow:remainingSeconds];
-        NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
-        [dateFormatter setLocale:[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"]];
-        [dateFormatter setDateFormat:IS_ENABLED(Uses24HoursTime) ? @"HH:mm" : @"h:mm a"];
-        remainingTimeText = [dateFormatter stringFromDate:estimatedEndTime];
+        remainingTimeText = YouModEstimatedEndTimeString(estimatedEndTime, IS_ENABLED(Uses24HoursTime));
     }
 
     NSString *safeRemainingTimeText = remainingTimeText ?: @"";

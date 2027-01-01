@@ -123,6 +123,8 @@ static void resetRecord(void) {
     /* Close all table candidates through the actual cleanup wrapper. */
     for (int fd = 0; fd < 64; ++fd) YMA13TLSCloseNoCancel(fd);
     CHECK(locksTaken == locksReleased);
+    memset(ymA13TLSHelloHistory, 0, sizeof(ymA13TLSHelloHistory));
+    ymA13TLSHelloHistoryNext = ymA13TLSHelloHistorySize = 0;
     memset(guarded, 0, sizeof(guarded));
     memset(&fakeInfo, 0, sizeof(fakeInfo)); fakeInfo.tcpi_state = TCPS_ESTABLISHED;
     fakeType = SOCK_STREAM; fakeFamily = AF_INET; fakePort = 443; fakeProbeError = 0;
@@ -482,6 +484,51 @@ int main(void) {
     }
     puts("PASS exact API light policy uses records without forced short write or NODELAY");
 
+    /* Record diagnostics report the first raw wire syscall, including the
+     * inserted header; source-byte retry returns remain unchanged. */
+    hello = makeHello("r1---sn-test.googlevideo.com", true);
+    CHECK(YMA13TLSBuildRecordPlan(hello.bytes, hello.length, wire, sizeof(wire), &plan));
+    YMA13TLSClientHelloInfo parsed;
+    CHECK(YMA13TLSParseClientHello(hello.bytes, hello.length, &parsed));
+    for (int mode = YMA13TLSModeRecordSplit; mode <= YMA13TLSModeCombined; ++mode) {
+        for (int kind = REAL_SEND; kind <= REAL_SENDMSG; ++kind) {
+            YMA13TLSHelloObservation recent[YMA13TLSHelloHistoryCount];
+            resetRecord(); atomic_store(&ymA13TLSMode, mode);
+            ssize_t first = callKind(kind, 7, hello.bytes, hello.length);
+            size_t firstWire = mode == YMA13TLSModeCombined ? plan.splitOffset : plan.wireLength;
+            CHECK(first == (ssize_t)YMA13TLSRecordSourceConsumed(&plan, firstWire));
+            CHECK(YMA13TLSHelloSnapshot(recent) == 1 && errno == EDOM);
+            CHECK(recent[0].firstResult == (ssize_t)firstWire && recent[0].firstErrno == 0);
+            CHECK(recent[0].splitInName == parsed.splitOffset - parsed.serverNameOffset);
+            CHECK(strcmp(recent[0].hostname, "r1---sn-test.googlevideo.com") == 0);
+            CHECK(recent[0].mode == mode && recent[0].callKind == kind);
+            finishRecord(kind, &hello, (size_t)first, wire, plan.wireLength);
+            CHECK(YMA13TLSHelloSnapshot(recent) == 1 && recent[0].firstResult == (ssize_t)firstWire);
+
+            resetRecord(); atomic_store(&ymA13TLSMode, mode);
+            queueStep(3, EDOM); queueStep(-1, EAGAIN);
+            CHECK(callKind(kind, 7, hello.bytes, hello.length) == 3);
+            CHECK(callKind(kind, 7, hello.bytes + 3, hello.length - 3) == -1 && errno == EAGAIN);
+            CHECK(YMA13TLSHelloSnapshot(recent) == 1 && errno == EAGAIN);
+            CHECK(recent[0].firstResult == 3 && recent[0].firstErrno == 0);
+            finishRecord(kind, &hello, 3, wire, plan.wireLength);
+            CHECK(YMA13TLSHelloSnapshot(recent) == 1 && recent[0].firstResult == 3);
+
+            const int firstErrors[] = {EAGAIN, EINTR, EPIPE};
+            for (size_t e = 0; e < sizeof(firstErrors) / sizeof(firstErrors[0]); ++e) {
+                resetRecord(); atomic_store(&ymA13TLSMode, mode);
+                queueStep(-1, firstErrors[e]);
+                CHECK(callKind(kind, 7, hello.bytes, hello.length) == -1 && errno == firstErrors[e]);
+                CHECK(YMA13TLSHelloSnapshot(recent) == 1 && errno == firstErrors[e]);
+                CHECK(recent[0].firstResult == -1 && recent[0].firstErrno == firstErrors[e]);
+                finishRecord(kind, &hello, 0, wire, plan.wireLength);
+                CHECK(YMA13TLSHelloSnapshot(recent) == 2);
+                CHECK(recent[0].firstResult == -1 && recent[0].firstErrno == firstErrors[e]);
+                CHECK(recent[1].firstResult == (ssize_t)firstWire && recent[1].firstErrno == 0);
+            }
+        }
+    }
+    puts("PASS first raw syscall diagnostics across record/combined short writes, errors and retries");
     printf("TLS record wrapper contracts: %lu checks passed (platform stubs only)\n", checks);
     return 0;
 }

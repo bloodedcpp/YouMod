@@ -197,6 +197,8 @@ static ssize_t mockSendmsg(int fd, const struct msghdr *message, int flags) {
 }
 static void reset(void) {
     CHECK(locksTaken == locksReleased);
+    memset(ymA13TLSHelloHistory, 0, sizeof(ymA13TLSHelloHistory));
+    ymA13TLSHelloHistoryNext = ymA13TLSHelloHistorySize = 0;
     memset(ymA13TLSLocks, 0, sizeof(ymA13TLSLocks));
     memset(&fakeInfo, 0, sizeof(fakeInfo)); fakeInfo.tcpi_state = TCPS_ESTABLISHED;
     fakeType = SOCK_STREAM; fakeFamily = AF_INET; fakePort = 443; fakeProbeError = 0;
@@ -230,6 +232,19 @@ static ssize_t ordinaryCall(int kind, Hello *hello) {
         case REAL_SENDMSG: return YMA13TLSSendmsg(7, &message, 0);
     }
     abort();
+}
+static void checkHelloObservation(Hello *hello, int kind, ssize_t result, int error) {
+    YMA13TLSHelloObservation entries[YMA13TLSHelloHistoryCount];
+    YMA13TLSClientHelloInfo parsed;
+    int savedErrno = errno;
+    CHECK(YMA13TLSHelloSnapshot(entries) == 1 && errno == savedErrno);
+    CHECK(YMA13TLSParseClientHello(hello->bytes, hello->length, &parsed));
+    CHECK(strlen(entries[0].hostname) == parsed.serverNameLength);
+    CHECK(memcmp(entries[0].hostname, hello->bytes + parsed.serverNameOffset, parsed.serverNameLength) == 0);
+    CHECK(entries[0].splitInName == parsed.splitOffset - parsed.serverNameOffset);
+    CHECK(entries[0].firstResult == result && entries[0].firstErrno == error);
+    CHECK(entries[0].callKind == kind && entries[0].mode == YMA13TLSModeTCPSplit);
+    CHECK(locksTaken == locksReleased);
 }
 int main(void) {
     Hello hello = makeHello("r1---sn-123.googlevideo.com", true), before = hello;
@@ -403,6 +418,53 @@ int main(void) {
     CHECK(atomic_load(&ymA13TLSCounters[YMA13TLSCountNonFresh]) == 1);
     reset(); hello = before; hello.bytes[0] = 0x17; expectUnchanged(&hello);
     for (size_t i = 0; i < YMA13TLSCounterCount; ++i) CHECK(atomic_load(&ymA13TLSCounters[i]) == 0);
+
+    /* Diagnostics observe the same syscall contract without leaking stale
+     * errno on success, or adding rows for the unsplit remainder/bypass. */
+    hello = before;
+    for (int kind = REAL_SEND; kind <= REAL_SENDMSG; ++kind) {
+        reset(); realResult = 2;
+        oneCall(ordinaryCall(kind, &hello), 2, split);
+        checkHelloObservation(&hello, kind, 2, 0);
+        realCalls = 0; realResult = -2; errno = EDOM;
+        expectUnchanged(&hello);
+        checkHelloObservation(&hello, kind, 2, 0);
+        const int errors[] = {EAGAIN, EINTR, EPIPE};
+        for (size_t e = 0; e < sizeof(errors) / sizeof(errors[0]); ++e) {
+            reset(); realResult = -1; realErrno = errors[e];
+            oneCall(ordinaryCall(kind, &hello), -1, split);
+            checkHelloObservation(&hello, kind, -1, errors[e]);
+        }
+        reset(); realResult = 0;
+        oneCall(ordinaryCall(kind, &hello), 0, split);
+        checkHelloObservation(&hello, kind, 0, 0);
+    }
+    reset();
+    for (int i = 0; i < 5; ++i) {
+        char host[64]; snprintf(host, sizeof(host), "r%d---sn-long-prefix.googlevideo.com", i);
+        hello = makeHello(host, true);
+        CHECK(YMA13TLSParseClientHello(hello.bytes, hello.length, &parsed));
+        fakeInfo.tcpi_txbytes = fakeInfo.tcpi_snd_sbbytes = 0;
+        realCalls = 0; errno = EDOM;
+        oneCall(ordinaryCall(REAL_SEND, &hello), (ssize_t)parsed.splitOffset, parsed.splitOffset);
+    }
+    YMA13TLSHelloObservation recent[YMA13TLSHelloHistoryCount];
+    CHECK(YMA13TLSHelloSnapshot(recent) == 4 && errno == realErrno);
+    for (int i = 0; i < 4; ++i) {
+        char host[64]; snprintf(host, sizeof(host), "r%d---sn-long-prefix.googlevideo.com", i + 1);
+        CHECK(strcmp(recent[i].hostname, host) == 0);
+        CHECK(recent[i].splitInName == strlen(host) - strlen("googlevideo.com") + 6);
+    }
+    for (int variant = 0; variant < 4; ++variant) {
+        reset(); hello = before;
+        if (variant == 0) atomic_store(&ymA13TLSMode, YMA13TLSModeOff);
+        if (variant == 1) hello = makeHello("accounts.google.com", true);
+        if (variant == 2) hello.bytes[0] = 0x17;
+        if (variant == 3) fakeInfo.tcpi_txbytes = 1;
+        expectUnchanged(&hello);
+        CHECK(YMA13TLSHelloSnapshot(recent) == 0 && errno == realErrno);
+    }
+    puts("PASS bounded SNI history, hostname-relative offsets, first syscall results/errno and bypass");
     printf("TLS splitter syscall contracts: %lu checks passed (platform stubs only)\n", checks - startChecks);
     return 0;
 }

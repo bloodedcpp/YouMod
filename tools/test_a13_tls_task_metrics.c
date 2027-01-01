@@ -68,6 +68,46 @@ static void checkSequential(void) {
     CHECK(YMA13TLSTaskAdvanceHighWater(&first, INT64_MAX) == 0);
 }
 
+static void checkErrorSnapshots(void) {
+    YMA13TLSTaskErrorSnapshot snapshot = YMA13TLSTaskErrorMake("NSURLErrorDomain", -1001);
+    CHECK(snapshot.present && !snapshot.truncated);
+    CHECK(strcmp(snapshot.domain, "NSURLErrorDomain") == 0 && snapshot.code == -1001);
+    YMA13TLSTaskErrorSnapshot other = YMA13TLSTaskErrorMake("EnvoyErrorDomain", -1200);
+    CHECK(strcmp(snapshot.domain, "NSURLErrorDomain") == 0 && snapshot.code == -1001);
+    CHECK(strcmp(other.domain, "EnvoyErrorDomain") == 0 && other.code == -1200);
+    snapshot = YMA13TLSTaskErrorMake(NULL, INT64_MIN);
+    CHECK(snapshot.present && !snapshot.truncated && snapshot.code == INT64_MIN);
+    CHECK(strcmp(snapshot.domain, "<unavailable>") == 0);
+    snapshot = YMA13TLSTaskErrorMake("", INT64_MAX);
+    CHECK(snapshot.domain[0] == '\0' && snapshot.code == INT64_MAX && !snapshot.truncated);
+
+    char domain[200];
+    memset(domain, 'a', sizeof(domain));
+    domain[127] = '\0';
+    snapshot = YMA13TLSTaskErrorMake(domain, 0);
+    CHECK(strlen(snapshot.domain) == 127 && !snapshot.truncated);
+    domain[127] = 'a'; domain[sizeof(domain) - 1] = '\0';
+    snapshot = YMA13TLSTaskErrorMake(domain, -1005);
+    CHECK(strlen(snapshot.domain) == 127 && snapshot.truncated && snapshot.code == -1005);
+
+    const char *characters[] = {"\xc2\xa2", "\xe2\x82\xac", "\xf0\x9f\x98\x80"};
+    for (size_t c = 0; c < sizeof(characters) / sizeof(characters[0]); ++c) {
+        size_t width = strlen(characters[c]);
+        for (size_t prefix = 122; prefix <= 128; ++prefix) {
+            memset(domain, 'a', sizeof(domain));
+            memcpy(domain + prefix, characters[c], width);
+            domain[prefix + width + 2] = '\0';
+            snapshot = YMA13TLSTaskErrorMake(domain, -1);
+            size_t expected = prefix + width <= 127 || prefix >= 127 ? 127 : prefix;
+            if (prefix + width + 2 <= 127) expected = prefix + width + 2;
+            CHECK(strlen(snapshot.domain) == expected);
+            CHECK(snapshot.truncated == (prefix + width + 2 > 127));
+            CHECK(memcmp(snapshot.domain, domain, expected) == 0);
+            CHECK(snapshot.domain[expected] == '\0');
+        }
+    }
+}
+
 static YMA13TLSTaskMetricCounters concurrent;
 static _Atomic(uint64_t) concurrentHighWater;
 static _Atomic(bool) concurrentFinished, concurrentFailed;
@@ -122,6 +162,7 @@ static void checkConcurrent(void) {
 
 int main(void) {
     checkSequential();
+    checkErrorSnapshots();
     checkConcurrent();
     printf("TLS task metrics: %u checks passed (2,000,000 concurrent samples)\n", checks);
     return 0;

@@ -3,12 +3,27 @@
 // to YouMod's naming and settings keys.
 #import "Headers.h"
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 
 static __weak AVPictureInPictureController *ActivePiP;
 static __weak UIView *ActiveCaptionView;
 static __weak UIView *PiPVideoView;
 static int PiPCaptionMode; // 0 unknown, 1 sample buffer, 2 other
 static BOOL RenderScheduled;
+// All cache/scheduling state and UIKit access below are confined to main.
+static NSUInteger RenderGeneration;
+static CFTimeInterval LastRenderAt;
+static const CFTimeInterval kYMPiPCaptionRenderInterval = 1.0 / 30.0;
+static NSArray *LastCaptionRenderKey; // one cue only; the overlay owns its bitmap
+
+static void YMPiPOnMain(dispatch_block_t block) {
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
+static void YMPiPInvalidateRenderKey(void) {
+    LastCaptionRenderKey = nil;
+}
 static BOOL PiPSessionActive;
 static BOOL PiPSettling; // a start/stop transition is still in flight
 static NSTimeInterval PiPTransitionAt = 0; // when the latest transition started
@@ -20,6 +35,10 @@ static __weak id ActiveCaptionController; // MLInnerTubeCaptionController
 // Touching AVKit while a start/stop transition is in flight deadlocks it.
 // Stamp every transition; caption work waits ~1.5s until it settles.
 static void YMPiPNoteTransition(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ YMPiPNoteTransition(); });
+        return;
+    }
     PiPTransitionAt = [NSDate timeIntervalSinceReferenceDate];
     PiPSettling = YES;
 }
@@ -255,6 +274,124 @@ static CGRect YMPiPCaptionTextRect(UIView *captionView, CGFloat *outLineHeight) 
     return textRect;
 }
 
+// Compare values, not a lossy text hash: roll-up lines, attributed runs,
+// accessibility font changes, placement and the final PiP canvas all matter.
+// Copies keep mutable attributed strings from changing our previous snapshot.
+static NSAttributedString *YMPiPCopyAttributedCue(NSAttributedString *source) {
+    if (!source.length) return [source copy];
+    NSMutableAttributedString *snapshot = [source mutableCopy];
+    [source enumerateAttributesInRange:NSMakeRange(0, source.length) options:0
+                           usingBlock:^(NSDictionary<NSAttributedStringKey, id> *attributes, NSRange range, BOOL *stop) {
+        // A shallow attributed-string copy can still share NSMutableParagraphStyle
+        // or NSShadow with the live label; freeze those attribute values too.
+        NSMutableDictionary *copied = [NSMutableDictionary dictionaryWithCapacity:attributes.count];
+        [attributes enumerateKeysAndObjectsUsingBlock:^(id name, id value, BOOL *stopAttribute) {
+            copied[name] = [value conformsToProtocol:@protocol(NSCopying)] ? [value copy] : value;
+        }];
+        [snapshot setAttributes:copied range:range];
+    }];
+    return [snapshot copy];
+}
+
+static void YMPiPCaptureViewCue(UIView *view, NSMutableArray *key, BOOL *hasText) {
+    [key addObject:@[NSStringFromClass(view.class), @(view.subviews.count),
+                     [NSValue valueWithCGAffineTransform:view.transform],
+                     @(view.effectiveUserInterfaceLayoutDirection),
+                     [view.traitCollection copy]]];
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *label = (UILabel *)view;
+        NSAttributedString *attributed = YMPiPCopyAttributedCue(label.attributedText);
+        NSString *text = [label.text copy];
+        if (attributed.length || text.length) *hasText = YES;
+        [key addObject:@[attributed ?: (id)NSNull.null, text ?: @"",
+                         label.font ?: (id)NSNull.null,
+                         label.textColor ?: (id)NSNull.null,
+                         label.highlightedTextColor ?: (id)NSNull.null,
+                         label.shadowColor ?: (id)NSNull.null,
+                         [NSValue valueWithCGSize:label.shadowOffset],
+                         @(label.highlighted), @(label.enabled),
+                         @(label.textAlignment), @(label.lineBreakMode),
+                         @(label.numberOfLines), @(label.adjustsFontSizeToFitWidth),
+                         @(label.minimumScaleFactor), @(label.baselineAdjustment),
+                         @(label.adjustsLetterSpacingToFitWidth)]];
+        // YouTube padding is private and can change with caption style.
+        @try {
+            [key addObject:@[[label valueForKey:@"verticalPadding"] ?: @0,
+                             [label valueForKey:@"horizontalPadding"] ?: @0]];
+        } @catch (id ex) {}
+    }
+    for (UIView *subview in view.subviews)
+        YMPiPCaptureViewCue(subview, key, hasText);
+}
+
+static id YMPiPCaptionColor(CGColorRef color) {
+    return color ? (id)[UIColor colorWithCGColor:color] : (id)NSNull.null;
+}
+
+static id YMPiPCaptionPath(CGPathRef path) {
+    return path ? CFBridgingRelease(CGPathCreateCopy(path)) : (id)NSNull.null;
+}
+
+// Include custom background/outline layers as well as UILabel properties.
+// Animated or opaque custom-drawing-only surfaces cannot be safely memoized.
+static void YMPiPCaptureLayerCue(CALayer *layer, NSMutableArray *key, BOOL *hasText, BOOL *cacheable) {
+    if (layer.animationKeys.count) *cacheable = NO;
+    // UILabel/CATextLayer backing images are derived from the semantic cue.
+    // A redundant UIKit backing-store refresh must not invalidate that cue.
+    BOOL textBacking = [layer.delegate isKindOfClass:[UILabel class]] || [layer isKindOfClass:[CATextLayer class]];
+    [key addObject:@[NSStringFromClass(layer.class), @(layer.sublayers.count), @(layer.mask != nil),
+                     [NSValue valueWithCGRect:layer.bounds],
+                     [NSValue valueWithCGPoint:layer.position],
+                     [NSValue valueWithCGPoint:layer.anchorPoint],
+                     [NSValue valueWithCATransform3D:layer.transform],
+                     [NSValue valueWithCATransform3D:layer.sublayerTransform],
+                     @(layer.opacity), @(layer.hidden), @(layer.masksToBounds),
+                     @(layer.cornerRadius), @(layer.borderWidth),
+                     YMPiPCaptionColor(layer.backgroundColor),
+                     YMPiPCaptionColor(layer.borderColor),
+                     YMPiPCaptionColor(layer.shadowColor),
+                     YMPiPCaptionPath(layer.shadowPath),
+                     @(layer.shadowOpacity), @(layer.shadowRadius),
+                     [NSValue valueWithCGSize:layer.shadowOffset],
+                     [NSValue valueWithCGRect:layer.contentsRect],
+                     [NSValue valueWithCGRect:layer.contentsCenter],
+                     @(layer.contentsScale), layer.contentsGravity ?: @"",
+                     textBacking ? (id)NSNull.null : (layer.contents ?: (id)NSNull.null)]];
+    if ([layer isKindOfClass:[CAShapeLayer class]]) {
+        CAShapeLayer *shape = (CAShapeLayer *)layer;
+        [key addObject:@[YMPiPCaptionPath(shape.path),
+                         YMPiPCaptionColor(shape.fillColor), YMPiPCaptionColor(shape.strokeColor),
+                         shape.fillRule ?: @"", shape.lineCap ?: @"", shape.lineJoin ?: @"",
+                         @(shape.lineWidth), @(shape.miterLimit), @(shape.strokeStart), @(shape.strokeEnd),
+                         @(shape.lineDashPhase), [shape.lineDashPattern copy] ?: @[]]];
+    }
+    if ([layer isKindOfClass:[CATextLayer class]]) {
+        CATextLayer *textLayer = (CATextLayer *)layer;
+        id text = textLayer.string;
+        if ([text respondsToSelector:@selector(length)] && [text length]) *hasText = YES;
+        id copiedText = [text isKindOfClass:[NSAttributedString class]] ? YMPiPCopyAttributedCue(text) :
+                        ([text conformsToProtocol:@protocol(NSCopying)] ? [text copy] : (id)NSNull.null);
+        [key addObject:@[copiedText,
+                         textLayer.font ? (__bridge id)textLayer.font : (id)NSNull.null,
+                         @(textLayer.fontSize), YMPiPCaptionColor(textLayer.foregroundColor),
+                         @(textLayer.wrapped), textLayer.truncationMode ?: @"",
+                         textLayer.alignmentMode ?: @""]];
+    }
+    if (layer.mask) YMPiPCaptureLayerCue(layer.mask, key, hasText, cacheable);
+    for (CALayer *sublayer in layer.sublayers)
+        YMPiPCaptureLayerCue(sublayer, key, hasText, cacheable);
+}
+
+static NSArray *YMPiPCaptionRenderKey(UIView *captionView, CGSize targetSize) {
+    NSMutableArray *key = [NSMutableArray arrayWithObjects:
+        [NSValue valueWithCGSize:targetSize], @(UIScreen.mainScreen.scale),
+        captionView.traitCollection.preferredContentSizeCategory ?: @"", nil];
+    BOOL hasText = NO, cacheable = YES;
+    YMPiPCaptureViewCue(captionView, key, &hasText);
+    YMPiPCaptureLayerCue(captionView.layer, key, &hasText, &cacheable);
+    return hasText && cacheable ? [key copy] : nil;
+}
+
 // Pixel fallback when no line labels are found: bounding box of the painted
 // ink, plus one line = the tallest contiguous run of painted probe rows.
 static CGRect YMPiPCaptionInkRect(UIView *captionView, CGSize size, CGFloat *outLineHeight) {
@@ -341,8 +478,9 @@ static void YMPiPDebouncedClear(void) {
     NSUInteger epoch = YMPiPCaptionEpoch;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        YMPiPCaptionClearPending = NO;
         if (epoch != YMPiPCaptionEpoch) return; // newer content landed
+        YMPiPCaptionClearPending = NO;
+        YMPiPInvalidateRenderKey();
         CaptionOverlay.imageView.image = nil;
         YMPiPApplyCaptionLift();
     });
@@ -353,6 +491,7 @@ static void YMPiPDebouncedClear(void) {
 static void YMPiPDismissCaptions(void) {
     YMPiPCaptionEpoch++; // cancel any pending debounced clear
     YMPiPCaptionClearPending = NO;
+    YMPiPInvalidateRenderKey();
     if (!CaptionOverlay) return;
     CaptionOverlay.imageView.image = nil;
     YMPiPApplyCaptionLift();
@@ -409,6 +548,23 @@ static void YMPiPRenderCaptions(void) {
     // (CA commit runs after our async render) and a stale crop blinks a frame.
     [captionView setNeedsLayout];
     [captionView layoutIfNeeded];
+
+    NSArray *renderKey = YMPiPCaptionRenderKey(captionView, CaptionOverlay.bounds.size);
+    if (renderKey && LastCaptionRenderKey && CaptionOverlay.imageView.image &&
+        [renderKey isEqualToArray:LastCaptionRenderKey]) {
+        // Same cue: cancel transient-gap clearing without probing pixels,
+        // allocating a graphics context or replacing the image.
+        YMPiPCaptionEpoch++;
+        YMPiPCaptionClearPending = NO;
+        if (relaidOut) {
+            captionView.bounds = wasBounds;
+            [captionView setNeedsLayout];
+        }
+        captionView.hidden = wasHidden;
+        captionView.alpha = wasAlpha;
+        YMPiPApplyCaptionLift();
+        return;
+    }
 
     UIImage *image = nil;
     BOOL hasContent = NO;
@@ -474,6 +630,8 @@ static void YMPiPRenderCaptions(void) {
     if (hasContent && image) {
         // Commit: invalidate any pending clear, swap the image in one go.
         YMPiPCaptionEpoch++;
+        YMPiPCaptionClearPending = NO;
+        LastCaptionRenderKey = renderKey;
         CaptionOverlay.imageView.image = image;
         // Re-position: the rendered size can change between cues.
         YMPiPApplyCaptionLift();
@@ -565,6 +723,10 @@ static CGFloat YMPiPScrubberInset(UIView *overlay) {
 // the source canvas. Bottom rows — and anything overlapping the strip — lift
 // above the seekbar. Exact point size, clamped inside the video rect.
 static void YMPiPApplyCaptionLift(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ YMPiPApplyCaptionLift(); });
+        return;
+    }
     if (!CaptionOverlay) return;
     UIImage *image = CaptionOverlay.imageView.image;
     if (!image) {
@@ -627,13 +789,18 @@ static void YMPiPInstallOverlay(UIView *videoView) {
         CaptionOverlay = [[YMPiPCaptionOverlay alloc] initWithFrame:CGRectZero];
     if (CaptionOverlay.superview != videoView)
         [videoView addSubview:CaptionOverlay];
+    CGSize previousSize = CaptionOverlay.bounds.size;
     CaptionOverlay.frame = YMPiPVideoRect(videoView);
+    if (!CGSizeEqualToSize(previousSize, CaptionOverlay.bounds.size))
+        YMPiPScheduleRender();
     YMPiPApplyCaptionLift();
     [videoView bringSubviewToFront:CaptionOverlay];
 }
 
 static void YMPiPDetachCaptions(void) {
     YMPiPCaptionEpoch++; // invalidate any pending debounced clear
+    YMPiPCaptionClearPending = NO;
+    YMPiPInvalidateRenderKey();
     [CaptionOverlay removeFromSuperview];
     CaptionOverlay.imageView.image = nil;
     PiPVideoView = nil;
@@ -657,7 +824,8 @@ static void YMPiPAttachCaptions(AVPictureInPictureController *pip) {
 
 // Runs after the transition settles: all AVKit probes and rasterization
 // happen here, never inside a start/stop transition.
-static void YMPiPPerformRender(AVPictureInPictureController *pip) {
+static void YMPiPPerformRender(AVPictureInPictureController *pip, NSUInteger generation) {
+    if (generation != RenderGeneration) return; // old session delayed work
     if (!PiPSessionActive || ActivePiP != pip) {
         RenderScheduled = NO;
         return;
@@ -669,7 +837,7 @@ static void YMPiPPerformRender(AVPictureInPictureController *pip) {
             RenderScheduled = YES; // keep this chain exclusive while it waits
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                YMPiPPerformRender(pip);
+                YMPiPPerformRender(pip, generation);
             });
         } else {
             RenderScheduled = NO;
@@ -677,6 +845,7 @@ static void YMPiPPerformRender(AVPictureInPictureController *pip) {
         return;
     }
     RenderScheduled = NO;
+    LastRenderAt = CACurrentMediaTime();
     // A transition is not a real session yet; wait until PiP is truly active.
     if (!pip.isPictureInPictureActive) return;
     if (!IS_ENABLED(PiPCaptions) || YMPiPNonYTPiP()) {
@@ -690,15 +859,28 @@ static void YMPiPPerformRender(AVPictureInPictureController *pip) {
 }
 
 static void YMPiPScheduleRender(void) {
-    if (RenderScheduled || !ActivePiP) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ YMPiPScheduleRender(); });
+        return;
+    }
+    if (RenderScheduled || !PiPSessionActive || !ActivePiP) return;
     RenderScheduled = YES;
     AVPictureInPictureController *pip = ActivePiP;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        YMPiPPerformRender(pip);
+    NSUInteger generation = RenderGeneration;
+    // Read latest state in one trailing block; no repeating or idle timer.
+    // Caption callbacks wait at most one 33 ms interval.
+    CFTimeInterval delay = MAX(0, kYMPiPCaptionRenderInterval - (CACurrentMediaTime() - LastRenderAt));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        YMPiPPerformRender(pip, generation);
     });
 }
 
 static void YMPiPCaptionControllerDidUpdate(id controller) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ YMPiPCaptionControllerDidUpdate(controller); });
+        return;
+    }
     if ([controller respondsToSelector:@selector(captionView)])
         ActiveCaptionView = [controller captionView];
     // Refresh the app's CC toggle state (KVC falls back to the _captionsHidden
@@ -711,6 +893,16 @@ static void YMPiPCaptionControllerDidUpdate(id controller) {
 }
 
 static void YMPiPPiPDidStart(AVPictureInPictureController *pip) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ YMPiPPiPDidStart(pip); });
+        return;
+    }
+    if (!PiPSessionActive || ActivePiP != pip) {
+        RenderGeneration++;
+        RenderScheduled = NO;
+        LastRenderAt = 0;
+        YMPiPInvalidateRenderKey();
+    }
     ActivePiP = pip;
     PiPSessionActive = YES;
     // Transition already stamped; the render waits for it to settle.
@@ -718,12 +910,30 @@ static void YMPiPPiPDidStart(AVPictureInPictureController *pip) {
 }
 
 static void YMPiPPiPDidStop(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ YMPiPPiPDidStop(); });
+        return;
+    }
+    RenderGeneration++;
+    RenderScheduled = NO;
+    LastRenderAt = 0;
     PiPSessionActive = NO;
     PiPCaptionMode = 0;
     PiPSettling = YES;
     PiPTransitionAt = [NSDate timeIntervalSinceReferenceDate];
     ActivePiP = nil;
     YMPiPDetachCaptions();
+}
+
+static void YMPiPTrackDidChange(id controller, BOOL active) {
+    YMPiPOnMain(^{
+        if (controller) ActiveCaptionController = controller;
+        CaptionTrackActive = active;
+        CaptionStateKnown = YES;
+        YMPiPInvalidateRenderKey();
+        if (!PiPSessionActive) return;
+        if (active) YMPiPScheduleRender(); else YMPiPDismissCaptions();
+    });
 }
 
 %hook YTCaptionViewController
@@ -766,20 +976,12 @@ static void YMPiPPiPDidStop(void) {
 
 - (void)setActiveCaptionTrack:(id)track selectionReason:(long long)reason {
     %orig;
-    ActiveCaptionController = self;
-    CaptionTrackActive = (track != nil);
-    CaptionStateKnown = YES;
-    if (!PiPSessionActive) return;
-    if (track) YMPiPScheduleRender(); else YMPiPDismissCaptions();
+    YMPiPTrackDidChange(self, track != nil);
 }
 
 - (void)setSelectedCaptionTrack:(id)track selectionReason:(long long)reason {
     %orig;
-    ActiveCaptionController = self;
-    CaptionTrackActive = (track != nil);
-    CaptionStateKnown = YES;
-    if (!PiPSessionActive) return;
-    if (track) YMPiPScheduleRender(); else YMPiPDismissCaptions();
+    YMPiPTrackDidChange(self, track != nil);
 }
 
 %end
@@ -788,10 +990,7 @@ static void YMPiPPiPDidStop(void) {
 
 - (void)setActiveCaptionTrack:(id)track source:(long long)source {
     %orig;
-    CaptionTrackActive = (track != nil);
-    CaptionStateKnown = YES;
-    if (!PiPSessionActive) return;
-    if (track) YMPiPScheduleRender(); else YMPiPDismissCaptions();
+    YMPiPTrackDidChange(nil, track != nil);
 }
 
 %end
@@ -802,10 +1001,17 @@ static void YMPiPPiPDidStop(void) {
     %orig;
     // Returns while the start transition is still in flight — never touch PiP
     // state here (deadlock). Stamp it; the render waits until it settles.
-    ActivePiP = self;
-    PiPSessionActive = YES;
-    YMPiPNoteTransition();
-    YMPiPScheduleRender();
+    AVPictureInPictureController *pip = self;
+    YMPiPOnMain(^{
+        RenderGeneration++;
+        RenderScheduled = NO;
+        LastRenderAt = 0;
+        YMPiPInvalidateRenderKey();
+        ActivePiP = pip;
+        PiPSessionActive = YES;
+        YMPiPNoteTransition();
+        YMPiPScheduleRender();
+    });
 }
 
 - (void)stopPictureInPicture {
@@ -849,7 +1055,7 @@ static void YMPiPPiPDidStop(void) {
 
 - (void)layoutSubviews {
     %orig;
-    if (!PiPSessionActive) return;
+    if (![NSThread isMainThread] || !PiPSessionActive) return;
     // Layout during the start/stop animation: AVKit re-entry deadlocks. Wait.
     if (!YMPiPSettled()) return;
     if (!IS_ENABLED(PiPCaptions)) {
@@ -872,7 +1078,7 @@ static void YMPiPPiPDidStop(void) {
 
 - (void)layoutSubviews {
     %orig;
-    if (!PiPSessionActive) return;
+    if (![NSThread isMainThread] || !PiPSessionActive) return;
     // Layout during the start/stop animation: AVKit re-entry deadlocks. Wait.
     if (!YMPiPSettled()) return;
     if (!IS_ENABLED(PiPCaptions)) {

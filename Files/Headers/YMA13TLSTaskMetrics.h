@@ -58,14 +58,43 @@ static inline bool YMA13TLSTaskMetricComplete(YMA13TLSTaskMetricCounters *counte
     return firstCompletion;
 }
 
+/* A bounded diagnostic snapshot, never an NSError/task reference. The source
+ * is Foundation's UTF-8 domain string. Truncation keeps a complete UTF-8 prefix. */
+typedef struct {
+    char domain[128];
+    int64_t code;
+    bool present, truncated;
+} YMA13TLSTaskErrorSnapshot;
+
+static inline YMA13TLSTaskErrorSnapshot YMA13TLSTaskErrorMake(const char *domain, int64_t code) {
+    YMA13TLSTaskErrorSnapshot snapshot = {.code = code, .present = true};
+    if (!domain) domain = "<unavailable>";
+    size_t length = 0;
+    while (length < sizeof(snapshot.domain) - 1 && domain[length]) {
+        snapshot.domain[length] = domain[length];
+        ++length;
+    }
+    snapshot.truncated = domain[length] != '\0';
+    if (snapshot.truncated && length) {
+        size_t start = length - 1;
+        while (start && ((unsigned char)snapshot.domain[start] & 0xc0) == 0x80) --start;
+        unsigned char lead = (unsigned char)snapshot.domain[start];
+        size_t width = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        if (length - start < width) length = start;
+    }
+    snapshot.domain[length] = '\0';
+    return snapshot;
+}
+
 #ifdef __OBJC__
+#include <errno.h>
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 
 /* One tiny object per observed task; released with the task. No task registry,
- * timers, polling, retained tasks, domain inspection or filesystem logging. */
+ * timers, polling, retained tasks or filesystem logging. */
 @interface YMA13TLSTaskMetricSample : NSObject {
 @public
     _Atomic(uint64_t) highWater;
@@ -91,6 +120,18 @@ static Class ymA13TLSEnvoyTaskClass;
 static Class ymA13TLSURLSessionTaskClass;
 static char ymA13TLSTaskMetricKey;
 static os_unfair_lock ymA13TLSTaskMetricCreationLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock ymA13TLSTaskErrorLock = OS_UNFAIR_LOCK_INIT;
+static YMA13TLSTaskErrorSnapshot ymA13TLSTaskLastErrors[2];
+
+static void YMA13TLSTaskRememberError(int index, NSError *error) {
+    if (index < 0 || index >= 2 || !error) return;
+    int savedErrno = errno;
+    YMA13TLSTaskErrorSnapshot snapshot = YMA13TLSTaskErrorMake(error.domain.UTF8String, (int64_t)error.code);
+    os_unfair_lock_lock(&ymA13TLSTaskErrorLock);
+    ymA13TLSTaskLastErrors[index] = snapshot;
+    os_unfair_lock_unlock(&ymA13TLSTaskErrorLock);
+    errno = savedErrno;
+}
 
 /* Call once during startup, before installing the corresponding getter hooks. */
 static void YMA13TLSTaskMetricsInitialize(void) {
@@ -150,6 +191,8 @@ static bool YMA13TLSTaskGetterABI(Class taskClass, SEL selector) {
 static void YMA13TLSObserveTaskError(id task, NSError *error) {
     int index = YMA13TLSTaskMetricIndex(task);
     if (index < 0) return;
+    // A later observer may supply an error after the first completion had nil.
+    YMA13TLSTaskRememberError(index, error);
     YMA13TLSTaskMetricSample *sample = YMA13TLSTaskMetricState(task);
     if (!sample) return;
     if (!YMA13TLSTaskMetricComplete(&ymA13TLSTaskMetrics[index],
@@ -164,23 +207,36 @@ static void YMA13TLSObserveTaskError(id task, NSError *error) {
 
 static NSString *YMA13TLSTaskMetricsDescription(void) {
     uint64_t values[2][4];
+    YMA13TLSTaskErrorSnapshot errors[2];
+    int savedErrno = errno;
+    os_unfair_lock_lock(&ymA13TLSTaskErrorLock);
+    memcpy(errors, ymA13TLSTaskLastErrors, sizeof(errors));
+    os_unfair_lock_unlock(&ymA13TLSTaskErrorLock);
+    errno = savedErrno;
+    NSString *lastErrors[2];
     for (int i = 0; i < 2; ++i) {
         values[i][0] = atomic_load_explicit(&ymA13TLSTaskMetrics[i].bytes, memory_order_relaxed);
         values[i][1] = atomic_load_explicit(&ymA13TLSTaskMetrics[i].getterCalls, memory_order_relaxed);
         values[i][2] = atomic_load_explicit(&ymA13TLSTaskMetrics[i].completions, memory_order_relaxed);
         values[i][3] = atomic_load_explicit(&ymA13TLSTaskMetrics[i].errors, memory_order_relaxed);
+        lastErrors[i] = errors[i].present ? [NSString stringWithFormat:@"%@%s %lld",
+            [NSString stringWithUTF8String:errors[i].domain] ?: @"<unavailable>",
+            errors[i].truncated ? "..." : "", (long long)errors[i].code] : @"none";
     }
     return [NSString stringWithFormat:
         @"HAM sampled bytes (these two task classes only; no domain attribution):\n"
          "Envoy: %llu B, getter samples %llu, finished %llu, errors %llu\n"
+         "Last NSError: %@\n"
          "URLSession: %llu B, getter samples %llu, finished %llu, errors %llu\n"
+         "Last NSError: %@\n"
          "Sum of each observed task's maximum received-byte count. Unsampled bytes are absent. "
          "Errors count unique tasks, including cancellation. "
          "Negative/decreasing samples ignored. Since process start; no polling.",
         (unsigned long long)values[0][0], (unsigned long long)values[0][1],
         (unsigned long long)values[0][2], (unsigned long long)values[0][3],
+        lastErrors[0],
         (unsigned long long)values[1][0], (unsigned long long)values[1][1],
-        (unsigned long long)values[1][2], (unsigned long long)values[1][3]];
+        (unsigned long long)values[1][2], (unsigned long long)values[1][3], lastErrors[1]];
 }
 #endif /* __OBJC__ */
 
