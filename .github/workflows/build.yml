@@ -1,0 +1,175 @@
+name: Build YouMod
+on:
+  push:
+    branches: [ "main" ]
+    paths-ignore: [ "**/README.md" ]
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Repository to build from'
+        required: true
+        default: 'Tonwalter888/YouMod'
+      branch:
+        description: 'Branch to build from'
+        required: true
+        default: 'main'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build YouMod
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout YouMod
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.branch }}
+          repository: ${{ inputs.repo }}
+          path: YouMod
+
+      - name: Install dependencies
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install make ldid gnu-sed autoconf automake libtool pkg-config dpkg
+          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+          echo "THEOS=${{ github.workspace }}/theos" >> $GITHUB_ENV
+
+      # Original from YTweaks
+      - name: Get Theos commit
+        run: |
+          get_commit_hash() {
+            local repo_url=$1
+            git ls-remote "$repo_url" HEAD | awk '{print substr($1,1,7)}'
+          }
+          echo "THEOS_COMMIT=$(get_commit_hash "https://github.com/roothide/theos")" >> $GITHUB_ENV
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v6
+        with:
+          path: theos
+          key: YouMod-16.5-SDK-${{ env.THEOS_COMMIT }}
+
+      - name: Setup Theos
+        if: ${{ steps.cache-theos.outputs.cache-hit != 'true' }}
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-src: 'https://github.com/roothide/theos'
+          theos-sdks: 'https://github.com/Tonwalter888/iOS-16.5-SDK'
+          theos-sdks-branch: 'main'
+
+      - name: Fix Theos od broken pipe issue
+        run: sed -i 's/od -c "$i" | head/od -c "$i" 2>\/dev\/null | head/g' "$THEOS/bin/convert_xml_plist.sh"
+
+      # <UTC date>-<build number that day>, e.g. 2026.12.7-1. Each release is tagged v<version>.
+      - name: Pick version
+        run: |
+          today=$(date -u +%Y.%-m.%-d)
+          tags=$(git ls-remote --tags --refs "https://github.com/${{ github.repository }}" "v$today-*")
+          last=$(echo "$tags" | sed -n 's/.*-\([0-9]*\)$/\1/p' | sort -n | tail -1)
+          echo "VERSION=$today-$((${last:-0} + 1))" >> $GITHUB_ENV
+          # Product version (e.g. 2.1), kept in control before the build id is stamped in.
+          echo "PRODUCT_VERSION=$(grep -m1 '^Version:' YouMod/control | cut -d' ' -f2)" >> $GITHUB_ENV
+
+      - name: Stamp version
+        run: |
+          cd YouMod
+          export SHA=$(git rev-parse HEAD)
+          perl -pi -e 's/^Version:.*/Version: $ENV{VERSION}/' control
+          echo "X-YouMod-Product-Version: $PRODUCT_VERSION" >> control
+          perl -pi -e 's/(#define YouModBuildID @")[^"]*/$1$ENV{VERSION}/; s/(#define YouModCommit @")[^"]*/$1$ENV{SHA}/' Files/Headers.h
+          grep -E '^(Version|X-YouMod-Product-Version):' control
+          grep 'define YouMod\(BuildID\|Version\|Commit\)' Files/Headers.h
+
+      - name: Build YouMod
+        run: |
+          cd YouMod
+          make clean package DEBUG=0 FINALPACKAGE=1
+          make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          mv packages/*.deb ${{ github.workspace }}
+
+      - name: Upload rootful .deb
+        uses: actions/upload-artifact@v7
+        with:
+          name: YouMod build ${{ env.VERSION }} rootful
+          path: ${{ github.workspace }}/*_iphoneos-arm.deb
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload rootless .deb
+        uses: actions/upload-artifact@v7
+        with:
+          name: YouMod build ${{ env.VERSION }} rootless
+          path: ${{ github.workspace }}/*_iphoneos-arm64.deb
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload roothide .deb
+        uses: actions/upload-artifact@v7
+        with:
+          name: YouMod build ${{ env.VERSION }} roothide
+          path: ${{ github.workspace }}/*_iphoneos-arm64e.deb
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Publish versioned release
+        run: |
+          REPO=${{ github.repository }}
+          SHA=$(git -C YouMod rev-parse HEAD)
+          TAG="v$VERSION"
+          gh release create "$TAG" --repo "$REPO" --target "$SHA" \
+            --title "v$PRODUCT_VERSION ($VERSION)" --notes "-"
+          gh release upload "$TAG" --repo "$REPO" ./*.deb
+          NOTES=$(printf '%s\n' \
+            '# Add our repository to your package manager!' \
+            "[![Add repository to Sileo](https://img.shields.io/badge/Add%20repository%20to-Sileo-turquoise)](https://tonwalter888.github.io/youmod-repo/sileo.html) [![Add repository to Zebra](https://img.shields.io/badge/Add%20repository%20to-Zebra-white)](https://tonwalter888.github.io/youmod-repo/zebra.html)" \
+            '' \
+            "Version $VERSION - ${SHA::7} - $(git -C YouMod log -1 --pretty=%s)" \
+            '' \
+            '<!--' \
+            "Build ${{ github.run_number }} - ${SHA::7} - $(git -C YouMod log -1 --pretty=%s)" \
+            '-->')
+          gh release edit "$TAG" --repo "$REPO" --prerelease=false --title "v$PRODUCT_VERSION ($VERSION)" --notes "$NOTES"
+
+      - name: Build APT repo
+        run: |
+          mkdir -p site/debs && cp ./*.deb site/debs/
+          curl -fsSL "https://github.com/Tonwalter888/YouMod/blob/main/Icon.png?raw=true" -o site/CydiaIcon.png
+          echo '<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Add to Sileo</title><script>location.href="sileo://source/https://tonwalter888.github.io/youmod-repo/"</script><a href="sileo://source/https://tonwalter888.github.io/youmod-repo/">Add to Sileo</a>' > site/sileo.html
+          echo '<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Add to Zebra</title><script>location.href="zbra://sources/add/https://tonwalter888.github.io/youmod-repo/"</script><a href="zbra://sources/add/https://tonwalter888.github.io/youmod-repo/">Add to Zebra</a>' > site/zebra.html
+          echo '<a href="https://github.com/Tonwalter888/YouMod">GitHub repo</a> - <a href=sileo.html>Add to Sileo</a> - <a href=zebra.html>Add to Zebra</a>' > site/index.html
+          cd site
+          dpkg-scanpackages -m debs > Packages
+          gzip -k Packages
+          bzip2 -k Packages
+          printf '%s\n' \
+            'Origin: YouMod' \
+            'Label: YouMod' \
+            'Suite: stable' \
+            "Version: $VERSION" \
+            'Codename: ios' \
+            'Architectures: iphoneos-arm iphoneos-arm64 iphoneos-arm64e' \
+            'Components: main' \
+            "Description: Automated repository for YouMod's latest builds" > Release
+          cat Packages Release
+          ls -R .
+
+      - name: Publish APT repo to Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          personal_token: ${{ secrets.PAGES_TOKEN }}
+          external_repository: Tonwalter888/youmod-repo
+          publish_branch: main
+          publish_dir: site
+          force_orphan: true
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com

@@ -1,0 +1,382 @@
+name: Build IPA with tweaks
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "URL to the decrypted IPA file"
+        default: ""
+        required: true
+        type: string
+
+      display_name:
+        description: "App Name (Optional)"
+        default: "YouTube"
+        required: true
+        type: string
+
+      bundle_id:
+        description: "Bundle ID (Optional)"
+        default: "com.google.ios.youtube"
+        required: true
+        type: string
+
+      icon_url:
+        description: "Custom App Icon URL (Optional, PNG/JPG link)"
+        default: ""
+        required: false
+        type: string
+
+      ytuhd:
+        description: "Integrate YTUHD (NECESSARY ON PRE-A18 DEVICES!)"
+        default: true
+        required: false
+        type: boolean
+
+      ryd:
+        description: "Integrate Return-YouTube-Dislikes"
+        default: true
+        required: false
+        type: boolean
+
+      demc:
+        description: "Integrate DontEatMyContent"
+        default: true
+        required: false
+        type: boolean
+
+      ytweaks:
+        description: "Integrate YTweaks"
+        default: true
+        required: false
+        type: boolean
+
+      youslider:
+        description: "Integrate YouSlider"
+        default: true
+        required: false
+        type: boolean
+
+      gonerino:
+        description: "Integrate Gonerino"
+        default: true
+        required: false
+        type: boolean
+
+      ytshare:
+        description: "Integrate youtube-native-share"
+        default: true
+        required: false
+        type: boolean
+
+      volboost:
+        description: "Integrate VolumeBoostYT (Requires iOS 16+)"
+        default: true
+        required: false
+        type: boolean
+
+      minimalnav:
+        description: "Integrate MinimalNav"
+        default: false
+        required: false
+        type: boolean
+
+      iosgridview:
+        description: "Integrate IOSGridView"
+        default: false
+        required: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build IPA with tweaks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    env:
+      THEOS: ${{ github.workspace }}/theos
+
+    steps:
+      - name: Hide Sensitive Inputs
+        uses: levibostian/action-hide-sensitive-inputs@v1
+        with:
+          exclude_inputs: bundle_id,display_name,icon_url,ryd,ytweaks,youslider,gonerino,demc,volboost,ytuhd,ytshare,minimalnav,iosgridview
+
+      - name: Install MEGA downloader
+        if: ${{ startsWith(inputs.ipa_url, 'https://mega.nz/') }}
+        run: /home/linuxbrew/.linuxbrew/bin/brew install megatools
+
+      - name: Download IPA from Mega share link
+        if: ${{ startsWith(inputs.ipa_url, 'https://mega.nz/') }}
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          /home/linuxbrew/.linuxbrew/bin/megadl --no-progress --path youtube.ipa "$IPA_URL"
+
+      - name: Download IPA from direct URL
+        if: ${{ !startsWith(inputs.ipa_url, 'https://mega.nz/') }}
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          wget "$IPA_URL" --quiet --no-verbose --tries=3 --retry-connrefused -O youtube.ipa
+
+      - name: Validate IPA
+        run: |
+          file_type=$(file --mime-type -b youtube.ipa)
+
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Validation failed: The downloaded file is not a valid IPA. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Get YouTube Version 
+        run: |
+          unzip -q youtube.ipa -d ytextracted
+          echo "YT_VERSION=$(grep -A 1 '<key>CFBundleVersion</key>' ytextracted/Payload/YouTube.app/Info.plist | grep '<string>' | awk -F'[><]' '{print $3}')" >> $GITHUB_ENV
+
+      - name: Download Custom App Icon
+        if: ${{ inputs.icon_url != '' }}
+        run: |
+          curl -sL "${{ inputs.icon_url }}" -o custom_icon.png
+          if [ -s custom_icon.png ]; then
+            echo "Custom icon downloaded successfully."
+          else
+            echo "Failed to download custom icon or empty file."
+            exit 1
+          fi
+
+      - name: Install Celadon
+        run: |
+          pipx install https://github.com/ZomkaDEV/celadon/archive/refs/heads/main.zip
+          pipx inject celadon Pillow
+
+      - name: Checkout YouMod
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: YouMod
+
+      - name: Install YouMod build dependencies
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install make ldid gnu-sed autoconf automake libtool pkg-config dpkg
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Get Theos commit
+        run: |
+          set -euo pipefail
+          theos_commit=$(git ls-remote https://github.com/roothide/theos HEAD | awk '{print substr($1,1,7)}')
+          [[ "$theos_commit" =~ ^[0-9a-f]{7}$ ]]
+          echo "THEOS_COMMIT=$theos_commit" >> "$GITHUB_ENV"
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/theos
+          key: YouMod-16.5-SDK-${{ env.THEOS_COMMIT }}
+
+      - name: Setup Theos
+        if: ${{ steps.cache-theos.outputs.cache-hit != 'true' }}
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-src: 'https://github.com/roothide/theos'
+          theos-sdks: 'https://github.com/Tonwalter888/iOS-16.5-SDK'
+          theos-sdks-branch: 'main'
+
+      - name: Fix Theos od broken pipe issue
+        run: sed -i 's/od -c "$i" | head/od -c "$i" 2>\/dev\/null | head/g' "$THEOS/bin/convert_xml_plist.sh"
+
+      - name: Pick local YouMod build version
+        working-directory: ${{ github.workspace }}/YouMod
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
+          [[ "$source_sha" == "$WORKFLOW_SHA" ]]
+          today=$(date -u +%Y.%-m.%-d)
+          tags=$(git ls-remote --tags --refs origin "v$today-*")
+          last=$(printf '%s\n' "$tags" | sed -n 's/.*-\([0-9]*\)$/\1/p' | sort -n | tail -1)
+          version="$today-$((${last:-0} + 1))"
+          product_version=$(sed -n 's/^Version: //p' control)
+          [[ -n "$product_version" && "$product_version" != *$'\n'* ]]
+          echo "YOUMOD_SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
+          echo "YOUMOD_VERSION=$version" >> "$GITHUB_ENV"
+          echo "YOUMOD_PRODUCT_VERSION=$product_version" >> "$GITHUB_ENV"
+
+      - name: Stamp local YouMod build provenance
+        working-directory: ${{ github.workspace }}/YouMod
+        run: |
+          set -euo pipefail
+          export VERSION="$YOUMOD_VERSION" SHA="$YOUMOD_SOURCE_SHA"
+          perl -pi -e 's/^Version:.*/Version: $ENV{VERSION}/; $_ = "" if /^X-YouMod-(Product-Version|Commit):/' control
+          printf 'X-YouMod-Product-Version: %s\nX-YouMod-Commit: %s\n' \
+            "$YOUMOD_PRODUCT_VERSION" "$YOUMOD_SOURCE_SHA" >> control
+          perl -pi -e 's/(#define YouModBuildID @")[^"]*/$1$ENV{VERSION}/; s/(#define YouModCommit @")[^"]*/$1$ENV{SHA}/' Files/Headers.h
+          grep -Fx "#define YouModVersion @\"$YOUMOD_PRODUCT_VERSION\"" Files/Headers.h
+          grep -Fx "#define YouModBuildID @\"$YOUMOD_VERSION\"" Files/Headers.h
+          grep -Fx "#define YouModCommit @\"$YOUMOD_SOURCE_SHA\"" Files/Headers.h
+
+      - name: Build local rootless YouMod package
+        working-directory: ${{ github.workspace }}/YouMod
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
+          build_marker=$(mktemp "$RUNNER_TEMP/youmod-build-start.XXXXXX")
+          trap 'rm -f "$build_marker"' EXIT
+          make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mapfile -d '' candidates < <(find "$PWD/packages" -maxdepth 1 -type f \
+            -name '*_iphoneos-arm64.deb' -newer "$build_marker" -print0)
+          if [[ ${#candidates[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one newly built rootless YouMod package, found ${#candidates[@]}."
+            exit 1
+          fi
+          package="${candidates[0]}"
+          [[ "$(dpkg-deb -f "$package" Package)" == dev.water888.youmod ]]
+          [[ "$(dpkg-deb -f "$package" Architecture)" == iphoneos-arm64 ]]
+          [[ "$(dpkg-deb -f "$package" Version)" == "$YOUMOD_VERSION" ]]
+          [[ "$(dpkg-deb -f "$package" X-YouMod-Product-Version)" == "$YOUMOD_PRODUCT_VERSION" ]]
+          [[ "$(dpkg-deb -f "$package" X-YouMod-Commit)" == "$WORKFLOW_SHA" ]]
+          cp -- "$package" "$GITHUB_WORKSPACE/youmod.deb"
+          proof="$GITHUB_WORKSPACE/youmod-build-proof"
+          mkdir -p "$proof"
+          dpkg-deb -f "$GITHUB_WORKSPACE/youmod.deb" > "$proof/control.txt"
+          dpkg-deb --fsys-tarfile "$GITHUB_WORKSPACE/youmod.deb" | tar -tf - > "$proof/payload.txt"
+          grep -Ex '(\./)?var/jb/Library/MobileSubstrate/DynamicLibraries/YouMod\.dylib' "$proof/payload.txt"
+          (cd "$GITHUB_WORKSPACE" && sha256sum youmod.deb) > "$proof/youmod.deb.sha256"
+          printf 'repository=%s\nsource_commit=%s\nworkflow_commit=%s\nversion=%s\nproduct_version=%s\nrun_id=%s\nrun_attempt=%s\n' \
+            "$GITHUB_REPOSITORY" "$YOUMOD_SOURCE_SHA" "$WORKFLOW_SHA" "$YOUMOD_VERSION" \
+            "$YOUMOD_PRODUCT_VERSION" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$proof/provenance.txt"
+
+      - name: Upload locally built YouMod package and provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: YouMod local rootless deb ${{ env.YOUMOD_VERSION }}
+          path: |
+            ${{ github.workspace }}/youmod.deb
+            ${{ github.workspace }}/youmod-build-proof/
+          if-no-files-found: error
+
+      - name: Clone Open in YouTube (Safari Extension)
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension.git
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout --quiet
+          mv *.appex ${{ github.workspace }}
+
+      - name: Download prebuilt tweaks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rel() { gh release download --repo "$1" --pattern "$2" --output "${{ github.workspace }}/$3"; }
+          apt() {
+            curl -fsSL "$1/Packages" | awk -v p="$2" '
+              /^Package:/ {pk=$2} /^Version:/ {v=$2} /^Architecture:/ {ar=$2}
+              /^Filename:/ && pk==p && ar=="iphoneos-arm64" {print v, $2}' | sort -V | tail -1 | cut -d' ' -f2 |
+              xargs -I{} curl -fsSL "$1/{}" -o "${{ github.workspace }}/$3"
+          }
+          ps() { apt https://poomsmart.github.io/repo "$@"; }
+          chariz() { apt https://repo.chariz.com "$@"; }
+          chariz com.ps.yougroupsettings ygs.deb
+          [ "${{ inputs.ryd }}" = true ] && chariz weeb.lillie.youtubedislikesreturn ryd.deb
+          ps com.ps.uncappedavplayer uncapavplayer.deb
+          [ "${{ inputs.ytuhd }}" = true ] && gh release download nightly --repo ZomkaDEV/YTUHD-builder --pattern '*_sideload.deb' --output ytuhd.deb
+          if [ "${{ inputs.youslider }}" = true ]; then
+            ps com.ps.youslider youslider.deb
+            curl -fsSL https://github.com/Tonwalter888/Tonwalter888.github.io/raw/refs/heads/main/debs/alderis.deb -o "${{ github.workspace }}/alderis.deb"
+          fi
+          [ "${{ inputs.demc }}" = true ] && rel therealFoxster/DontEatMyContent '*_iphoneos-arm64.deb' demc.deb
+          [ "${{ inputs.ytweaks }}" = true ] && rel fosterbarnes/YTweaks YTweaks-Rootless.deb ytweaks.deb
+          [ "${{ inputs.gonerino }}" = true ] && rel castdrian/Gonerino '*_iphoneos-arm64.deb' gonerino.deb
+          [ "${{ inputs.ytshare }}" = true ] && rel jkhsjdhjs/youtube-native-share '*_iphoneos-arm64.deb' ytnativeshare.deb
+          [ "${{ inputs.volboost }}" = true ] && rel irum0320/VolumeBoostYT '*_iphoneos-arm64.deb' volboostyt.deb
+          [ "${{ inputs.minimalnav }}" = true ] && rel TributeOne/MinimalNav '*-rootless.deb' minimalnav.deb
+          [ "${{ inputs.iosgridview }}" = true ] && rel TributeOne/IOSGridView '*-rootless.deb' iosgridview.deb
+          ls -l ${{ github.workspace }}/*.deb
+
+      - name: Inject Tweaks Into IPA
+        run: |
+          icon_arg=""
+          if [ -f custom_icon.png ]; then
+            icon_arg="-k custom_icon.png"
+          fi
+          celadon -i youtube.ipa -o stage.ipa -uwef *.deb -n "${{ inputs.display_name }}" -b ${{ inputs.bundle_id }} $icon_arg
+          
+      - name: Check Mach-O header room (compact if needed)
+        run: |
+          python3 YouMod/tools/machohdr.py check \
+            ytextracted/Payload/YouTube.app/YouTube \
+            stage.ipa \
+            "YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa"
+
+      - name: Remove App Store DRM leftovers (SC_Info)
+        run: |
+          ipa="YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa"
+          zip -d "$ipa" 'Payload/*.app/SC_Info/*' || [ $? -eq 12 ]
+          if unzip -Z1 "$ipa" | grep -qE '^Payload/[^/]+\.app/SC_Info/'; then
+            echo "::error::SC_Info is still in $ipa"
+            exit 1
+          fi
+
+      - name: Slim IPA and verify retained tweak binaries
+        id: slim-ipa
+        env:
+          INCLUDE_YTUHD: ${{ inputs.ytuhd }}
+          INCLUDE_NATIVE_SHARE: ${{ inputs.ytshare }}
+          INCLUDE_VOLUME_BOOST: ${{ inputs.volboost }}
+          INCLUDE_MINIMAL_NAV: ${{ inputs.minimalnav }}
+        run: |
+          set -euo pipefail
+          source_ipa="YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa"
+          output_ipa="YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}_downloader_A13.ipa"
+          required=(--profile workflow)
+          if [[ "$INCLUDE_YTUHD" == true ]]; then
+            required+=(--require-binary Frameworks/YTUHD.dylib)
+          fi
+          if [[ "$INCLUDE_NATIVE_SHARE" == true ]]; then
+            required+=(--require-binary Frameworks/YouTubeNativeShare.dylib)
+          fi
+          if [[ "$INCLUDE_VOLUME_BOOST" == true ]]; then
+            required+=(--require-binary Frameworks/VolumeBoostYT.dylib)
+          fi
+          if [[ "$INCLUDE_MINIMAL_NAV" == true ]]; then
+            required+=(--require-binary Frameworks/MinimalNav.dylib)
+          fi
+          source_sha=$(sha256sum "$source_ipa" | cut -d' ' -f1)
+          python3 YouMod/tools/slim_ipa.py "$source_ipa" "$output_ipa" \
+            --expected-sha256 "$source_sha" "${required[@]}"
+          printf 'ipa=%s\naudit=%s\n' "$output_ipa" "${output_ipa%.ipa}.audit.json" >> "$GITHUB_OUTPUT"
+
+      - name: Upload slim IPA and preservation audit
+        uses: actions/upload-artifact@v7
+        with:
+          name: YouMod A13 IPA ${{ env.YOUMOD_VERSION }}
+          path: |
+            ${{ steps.slim-ipa.outputs.ipa }}
+            ${{ steps.slim-ipa.outputs.audit }}
+          if-no-files-found: error
+
+      - name: Create a Draft Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: youmod-ipa${{ github.run_number }}
+          name: v${{ env.YOUMOD_PRODUCT_VERSION }} (${{ env.YOUMOD_VERSION }})
+          files: |
+            ${{ steps.slim-ipa.outputs.ipa }}
+            ${{ steps.slim-ipa.outputs.audit }}
+          draft: true
+
+      - name: Job Summary - Build Complete
+        run: |
+          printf '### A13 IPA ready\n\nRetained executable and resource files were SHA-256 verified. Only FFmpeg development files and locales other than ru/en/Base were removed. Sign the modified app before installation.\n\nIPA: `%s`\n\nThe slim IPA and audit are available in the workflow artifacts and draft release.\n' \
+            '${{ steps.slim-ipa.outputs.ipa }}' >> "$GITHUB_STEP_SUMMARY"

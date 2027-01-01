@@ -1,0 +1,348 @@
+#import "Headers.h"
+#import <objc/message.h>
+
+extern UIColor *YMOLEDDynamicColor(UIView *view, UIColor *lightColor);
+
+static const void *kYMLiquidGlassBackdropKey = &kYMLiquidGlassBackdropKey;
+
+// sdk check for older yt versions: below 26 there is no Liquid Glass, so
+// the same hooks fall back to a flat gray fill instead.
+BOOL YMHostBundleSupportsLiquidGlass(void) {
+    static BOOL supported = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *platformVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"DTPlatformVersion"];
+        // Not @available: it fails to link on some Linux toolchains.
+        supported = [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){26, 0, 0}] &&
+                    platformVersion != nil && [platformVersion compare:@"26.0" options:NSNumericSearch] != NSOrderedAscending;
+    });
+    return supported;
+}
+
+// Whether the liquid-glass feature is actually in play: the same condition that
+// loads the Glass group below. Shared so other theming (the OLED black theme)
+// can stay out of its way.
+BOOL YouModLiquidGlassActive(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    return [defaults boolForKey:LiquidGlass] && YMHostBundleSupportsLiquidGlass();
+}
+
+static UIVisualEffect *YMCreateSystemBarGlassEffect(void) {
+    Class glass = %c(UIGlassEffect);
+    SEL selector = @selector(effectWithStyle:);
+    if (glass && [glass respondsToSelector:selector]) {
+        UIVisualEffect *(*createEffect)(id, SEL, NSInteger) = (UIVisualEffect *(*)(id, SEL, NSInteger))objc_msgSend;
+        return createEffect(glass, selector, 0); // UIGlassEffectStyleRegular
+    }
+    return nil;
+}
+
+// Flat fallback rounding — matches YouTube's search bar (shared constant).
+static CGFloat const YMGlassFallbackCornerRadius = YMCornerRadiusSearchBar;
+
+// Flat gray fill that tracks its host's rounded corners. Hosts usually pin
+// their cornerRadius after the backdrop is installed and don't clip subviews,
+// so a plain square fill would poke past the rounding and override it.
+@implementation YMGlassBackdropView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CALayer *hostLayer = self.superview.layer;
+    if (!hostLayer) return;
+    if (self.layer.cornerRadius != hostLayer.cornerRadius) self.layer.cornerRadius = hostLayer.cornerRadius;
+    if (self.layer.cornerCurve != hostLayer.cornerCurve) self.layer.cornerCurve = hostLayer.cornerCurve;
+}
+@end
+
+static UIView *YMEnsureGlassBackdrop(UIView *view) {
+    BOOL glassActive = YouModLiquidGlassActive();
+    UIView *backdrop = objc_getAssociatedObject(view, kYMLiquidGlassBackdropKey);
+    if (backdrop && [backdrop isKindOfClass:[UIVisualEffectView class]] != glassActive) {
+        [backdrop removeFromSuperview];
+        objc_setAssociatedObject(view, kYMLiquidGlassBackdropKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        backdrop = nil;
+    }
+    if (!backdrop) {
+        if (glassActive) {
+            UIVisualEffect *effect = YMCreateSystemBarGlassEffect();
+            if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+            UIVisualEffectView *glassView = [[UIVisualEffectView alloc] initWithEffect:effect];
+            glassView.userInteractionEnabled = NO;
+            glassView.isAccessibilityElement = NO;
+            glassView.accessibilityElementsHidden = YES;
+            backdrop = glassView;
+        } else {
+            // Disabled or unsupported glass: the same dynamic gray the
+            // settings / download-library search fields use — instead of
+            // YouTube's frosted glass blur.
+            YMGlassBackdropView *fill = [YMGlassBackdropView new];
+            fill.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+                return (trait.userInterfaceStyle == UIUserInterfaceStyleDark) ? [UIColor secondarySystemBackgroundColor] : [UIColor systemGray5Color];
+            }];
+            // Hosts that already carry their rounding (e.g. the SB pill) get it
+            // immediately; pins applied later are picked up in layoutSubviews.
+            fill.layer.cornerRadius = view.layer.cornerRadius;
+            backdrop = fill;
+            backdrop.userInteractionEnabled = NO;
+            backdrop.isAccessibilityElement = NO;
+            backdrop.accessibilityElementsHidden = YES;
+        }
+        [view insertSubview:backdrop atIndex:0];
+        // Flexible: pinned on all sides so the glass stretches with the host while
+        // it is dragged or resized — no manual frame syncing needed.
+        backdrop.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [backdrop.leadingAnchor constraintEqualToAnchor:view.leadingAnchor],
+            [backdrop.trailingAnchor constraintEqualToAnchor:view.trailingAnchor],
+            [backdrop.topAnchor constraintEqualToAnchor:view.topAnchor],
+            [backdrop.bottomAnchor constraintEqualToAnchor:view.bottomAnchor],
+        ]];
+        objc_setAssociatedObject(view, kYMLiquidGlassBackdropKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return backdrop;
+}
+
+// Panel background: glass blur only when enabled on a supported host;
+// otherwise use the flat search-field gray.
+void YouModApplyFrostedPanelBackgroundToView(UIView *view) {
+    if (!view) return;
+    YMEnsureGlassBackdrop(view);
+    view.backgroundColor = [UIColor systemGray6Color];
+}
+
+void YouModApplyLiquidGlassToView(UIView *view, BOOL wantsBackground) {
+    if (!view) return;
+    BOOL glassActive = YouModLiquidGlassActive();
+    if (glassActive) {
+        view.layer.cornerRadius = CGRectGetHeight(view.bounds) / 2.0;
+    } else if (view.layer.cornerRadius == 0) {
+        // Disabled or unsupported glass: round the flat gray fill like the search
+        // bar instead of a capsule. Views that pin their own radius (the library
+        // type pills, panels) keep it.
+        view.layer.cornerRadius = YMGlassFallbackCornerRadius;
+    }
+    if (glassActive) {
+        if ([view isKindOfClass:%c(YTChipCloudChipView)]) [view setValue:nil forKey:@"_touchFeedbackView"];
+        else if ([view isKindOfClass:%c(YTLightweightQTMButton)]) {
+            ((YTLightweightQTMButton *)view).touchFeedbackView = nil;
+            ((YTLightweightQTMButton *)view).inkView = nil;
+        }
+        if (wantsBackground && [view respondsToSelector:@selector(tuui_applyFlexibleClearGlassWithShadowBackground)]) [view tuui_applyFlexibleClearGlassWithShadowBackground];
+        else if (!wantsBackground && [view respondsToSelector:@selector(tuui_applyFlexibleSmallGlassBackground)]) [view tuui_applyFlexibleSmallGlassBackground];
+    } else if (wantsBackground) {
+        // Keep a flat backdrop when glass is disabled or unsupported.
+        YMEnsureGlassBackdrop(view);
+    }
+}
+
+%group Glass
+%hook YTChipCloudChipView
+- (void)didMoveToWindow {
+    %orig;
+    if (self.renderer && [self.renderer.description containsString:@"STYLE_FULL_SCREEN_RELATED"]) return;
+    YouModApplyLiquidGlassToView(self, YES);
+}
+%end
+
+%hook YTRightNavigationButtons
+- (NSArray <YTQTMButton *> *)visibleButtons {
+    NSArray <YTQTMButton *> *buttons = %orig;
+    YouModApplyLiquidGlassToView(self, YES);
+    for (YTQTMButton *button in buttons) {
+        button.flatButtonHasOpaqueBackground = NO;
+        button.touchFeedbackView = nil;
+        for (UIView *sub in button.subviews) {
+            if ([sub isKindOfClass:%c(YTTouchFeedbackView)]) {
+                sub.alpha = 0;
+                break;
+            }
+        }
+    }
+    return buttons;
+}
+- (void)setLeadingPadding:(CGFloat)padding { %orig(0); }
+- (void)setTailingPadding:(CGFloat)padding { %orig(0); }
+%end
+
+%hook YTHomeTabPillView
+- (void)setBackgroundColor:(UIColor *)color {
+    YouModApplyLiquidGlassToView(self, NO);
+    %orig([UIColor clearColor]);
+}
+%end
+
+%hook YTSearchViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    UIView *voiceView = [self valueForKey:@"_voiceButtonContainerView"];
+    for (UIView *sub in voiceView.subviews) {
+        if (![sub isKindOfClass:%c(UIButton)]) [sub removeFromSuperview];
+        else YouModApplyLiquidGlassToView(sub, YES);
+    }
+}
+%end
+
+%hook YTSearchViewControllerImpl
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    UIView *voiceView = [self valueForKey:@"_voiceButtonContainerView"];
+    for (UIView *sub in voiceView.subviews) {
+        if (![sub isKindOfClass:%c(UIButton)]) [sub removeFromSuperview];
+        else YouModApplyLiquidGlassToView(sub, YES);
+    }
+}
+%end
+
+%hook YTSearchBarView
+- (void)setBackgroundColor:(UIColor *)color {
+    YouModApplyLiquidGlassToView(self, YES);
+    %orig([UIColor clearColor]);
+}
+- (void)layoutSubviews {
+    %orig;
+    self.layer.cornerRadius = self.bounds.size.height / 2.0;
+}
+%end
+
+%hook YTEngagementPanelHeaderView
+- (void)didMoveToWindow {
+    %orig;
+    for (UIView *sub in self.subviews) if ([sub isKindOfClass:%c(YTQTMButton)]) YouModApplyLiquidGlassToView(sub, YES);
+}
+%end
+
+%hook YTTouchFeedbackView
+- (void)setHidden:(BOOL)arg { 
+    if (self.superview && self.superview.accessibilityIdentifier && [self.superview.accessibilityIdentifier isEqualToString:@"id.search.cleartext.button"]) self.alpha = 0;
+    %orig;
+}
+%end
+
+%hook GSKRedMicButton
+- (void)didMoveToWindow {
+    %orig;
+    YouModApplyLiquidGlassToView(self, NO);
+}
+%end
+
+%hook YTLeftNavigationButtons
+- (YTQTMButton *)backButton {
+    YTQTMButton *orig = %orig;
+    if (orig) YouModApplyLiquidGlassToView(orig, YES);
+    return orig;
+}
+%end
+
+%hook YTInlineSignInChannelCell
+- (void)didMoveToWindow {
+    %orig;
+    YTQTMButton *button = [self valueForKey:@"_editChannelButton"];
+    if (button) YouModApplyLiquidGlassToView(button, YES);
+}
+%end
+
+%hook YTFirstTimeSignInView
+- (void)didMoveToWindow {
+    %orig;
+    for (NSString *ivar in @[@"_chooseAccountButton", @"_alternateAccountButton"]) {
+        YTQTMButton *button = [self valueForKey:ivar];
+        if (button != nil) YouModApplyLiquidGlassToView(button, YES);
+    }
+}
+%end
+
+%hook YTBackgroundPromoCell
+- (YTQTMButton *)ctaButton {
+    YTQTMButton *orig = %orig;
+    if (orig) YouModApplyLiquidGlassToView(orig, YES);
+    return orig;
+}
+%end
+
+%hook YTReelHeaderView
+- (void)addBackButton:(YTQTMButton *)button toStackView:(UIStackView *)stackView {
+    if (button) YouModApplyLiquidGlassToView(button, NO);
+    %orig;
+}
+%end
+
+%hook GOOPopoverView
+- (void)setBackgroundColor:(UIColor *)color { %orig([UIColor clearColor]); }
+%end
+
+%hook YTActionSheetHeaderView
+- (void)setBackgroundColor:(UIColor *)color { %orig([UIColor clearColor]); }
+%end
+
+%hook GOOShrinkWrapView
+- (void)didMoveToWindow {
+    %orig;
+    [self avkit_setGlassBackgroundStyle:2];
+}
+%end
+
+%hook YTContextualSheetView
+- (void)didMoveToWindow {
+    %orig;
+    [self avkit_setGlassBackgroundStyle:2];
+}
+%end
+
+@interface GOOHUDMessageViewDefault : UIView
+@property (nonatomic, strong, readwrite) UIControl *containerView;
+@property (nonatomic, strong, readwrite) UILabel *label;
+@end
+
+@interface YTHUDMessageView : GOOHUDMessageViewDefault
+@end
+
+%hook YTHUDMessageView
+- (void)didMoveToWindow {
+    %orig;
+    UIControl *container = self.containerView;
+    container.backgroundColor = [UIColor clearColor];
+    [container avkit_setGlassBackgroundStyle:2];
+    UILabel *l = self.label;
+    l.textColor = [UIColor colorWithDynamicProvider:^UIColor * _Nonnull(UITraitCollection * _Nonnull traitCollection) {
+        return [YMHelpers isDarkMode:l] ? [UIColor whiteColor] : [UIColor blackColor];
+    }];
+}
+%end
+%end
+
+// Shared dialog/sheet hooks for both Liquid Glass and OLEDTheme so each class is only hooked once.
+%group DialogAppearance
+%hook YTContextualWrapView
+- (void)setBackgroundColor:(UIColor *)color {
+    if (YouModLiquidGlassActive()) return %orig([UIColor clearColor]);
+    %orig(YMOLEDDynamicColor(self, [UIColor whiteColor]));
+}
+%end
+
+%hook YTDialogContainerScrollView
+- (void)setBackgroundColor:(UIColor *)color {
+    if (YouModLiquidGlassActive()) return %orig([UIColor clearColor]);
+    %orig(YMOLEDDynamicColor(self, [UIColor whiteColor]));
+}
+- (void)willMoveToSuperview:(UIView *)view {
+    %orig;
+    if (YouModLiquidGlassActive() && view && [view isKindOfClass:%c(YTDraggableView)]) [self avkit_setGlassBackgroundStyle:2];
+}
+%end
+
+%hook GOODialogView
+- (void)setBackgroundColor:(UIColor *)color {
+    if (![self.superview isKindOfClass:%c(YTAlertView)] && YouModLiquidGlassActive()) color = [UIColor clearColor];
+    else if (color != [UIColor clearColor]) color = YMOLEDDynamicColor(self, [UIColor whiteColor]);
+    %orig(color);
+}
+%end
+%end
+
+%ctor {
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
+        LiquidGlass: @NO
+    }];
+    %init;
+    if (YouModLiquidGlassActive()) %init(Glass);
+    if (YouModLiquidGlassActive() || IS_ENABLED(OLEDTheme)) %init(DialogAppearance);
+}

@@ -1,0 +1,13 @@
+.DS_Store
+modules/
+packages/
+.cache/
+.theos/
+
+# Windows/WSL copy artifacts
+*:Zone.Identifier
+
+*.ipa
+*.deb
+*.json
+*.patch
