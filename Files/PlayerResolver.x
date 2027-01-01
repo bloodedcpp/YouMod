@@ -23,8 +23,8 @@ static void YMResolveLogf(NSString *format, ...) {
     NSLog(@"[YouMod] resolve: %@", line);
     static NSDateFormatter *formatter;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ formatter = [NSDateFormatter new]; formatter.dateFormat = @"HH:mm:ss.SSS"; gLogLines = [NSMutableArray array]; });
-    @synchronized (gLogLines) {
+    @synchronized (YMPlayerResolver.class) {
+        dispatch_once(&once, ^{ formatter = [NSDateFormatter new]; formatter.dateFormat = @"HH:mm:ss.SSS"; gLogLines = [NSMutableArray array]; });
         [gLogLines addObject:[NSString stringWithFormat:@"%@ %@", [formatter stringFromDate:NSDate.date], line]];
         if (gLogLines.count > 60) [gLogLines removeObjectAtIndex:0];
     }
@@ -424,7 +424,6 @@ static void YMInstallPlayerHooks(void) {
     BOOL poToken = YMInstallInstanceHook(@"YTIServiceIntegrityDimensions", @"setPoToken:", (IMP)YMSetPoToken, &gOrigSetPoToken);
 
     if (init && service && playback && prefetch && factory && extended && mint && poToken) {
-        YMResolveLog(@"player path hooked");
         return;
     }
     if (++gHookAttempts >= 30) {
@@ -437,7 +436,6 @@ static void YMInstallPlayerHooks(void) {
 
 %ctor {
     YMInstallPlayerHooks();
-    YMRestoreRequest();
 }
 
 #pragma mark - Public entry
@@ -472,8 +470,7 @@ static id YMWrapInPlaybackRequest(id request, id playbackRequest) {
 + (void)appendLog:(NSString *)line { YMResolveLogf(@"%@", line); }
 
 + (NSString *)recentLog {
-    YMResolveLogf(@"recentLog read");
-    @synchronized (gLogLines) { return [gLogLines componentsJoinedByString:@"\n"]; }
+    @synchronized (YMPlayerResolver.class) { return gLogLines ? [gLogLines componentsJoinedByString:@"\n"] : @""; }
 }
 
 + (BOOL)templateReady {

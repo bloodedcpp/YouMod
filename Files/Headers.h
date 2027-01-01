@@ -251,7 +251,10 @@
 
 #define SABRDownload @"YouModSABRDownload"
 
-#define IS_ENABLED(k) [[NSUserDefaults standardUserDefaults] boolForKey:k]
+// Only the two legacy A13 feed switches are overridden by the adaptive matrix.
+// All other preferences retain their normal NSUserDefaults behavior.
+extern BOOL YouModA13AdaptivePreferenceEnabled(NSString *key);
+#define IS_ENABLED(k) YouModA13AdaptivePreferenceEnabled((k))
 #define INTFORVAL(v) [[NSUserDefaults standardUserDefaults] integerForKey:v]
 #define FixPlaybackIssues @"YouModFixPlaybackIssues"
 #define MuteButton @"YouModMuteButton"
@@ -326,6 +329,7 @@
 #define A13EconomizeThumbnailsCellular @"YouModA13EconomizeThumbnailsCellular"
 #define A13TelemetryBlockEnabled @"YouModA13TelemetryBlockEnabled"
 #define A13StartupTrimEnabled @"YouModA13StartupTrimEnabled"
+#define A13StartupTasksTrim @"YouModA13StartupTasksTrim"
 #define A13MDXOnDemandEnabled @"YouModA13MDXOnDemandEnabled"
 #define A13InlinePlaybackOffEnabled @"YouModA13InlinePlaybackOffEnabled"
 #define A13AnalyticsTrimEnabled @"YouModA13AnalyticsTrimEnabled"
@@ -333,6 +337,10 @@
 #define A13AmbientOffEnabled @"YouModA13AmbientOffEnabled"
 #define A13DeadlockFixEnabled @"YouModA13DeadlockFixEnabled"
 #define A13NotificationsOff @"YouModA13NotificationsOff"
+#define A13AdaptivePolicyEnabled @"YouModA13AdaptivePolicyEnabled"
+#define A13ForceLowDataMode @"YouModA13ForceLowDataMode"
+#define A13EnvoyQUICOffEnabled @"YouModA13EnvoyQUICOffEnabled"
+#define A13TCPClientHelloSplitEnabled @"YouModA13TCPClientHelloSplitEnabled"
 #define AudioTrack @"YouModAudioTrackSegment"
 // Ordered language codes for the "Selected audio track"/"Selected captions"
 // pickers (YMLanguageSelector.x). Legacy single-index keys are migrated to
@@ -600,6 +608,19 @@
 
 @interface YTStartupNonCriticalOfflineNotificationTask : NSObject
 - (void)executeStartupTask;
+@end
+
+@interface YTStartupNonCriticalSettingsLoggingTask : NSObject
+- (void)executeStartupTask;
+@end
+
+@interface YTStartupNonCriticalNumberOfAccountsOnDeviceTask : NSObject
+- (void)executeStartupTask;
+@end
+
+@interface YTColdConfigCrossPlatformCoreClientGlobalConfigImpl : NSObject
+- (BOOL)iosEnableMarqueeVariableFontPrecriticalPrewarm;
+- (BOOL)iosEnableMarqueeVariableFontPrewarm;
 @end
 
 @interface YTNotificationOSSettingEntityControllerImpl : NSObject

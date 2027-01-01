@@ -4,9 +4,9 @@
 #import <dlfcn.h>
 
 static Class gFFmpegKitClass = nil;
+static Class gFFprobeKitClass = nil;
 static Class gReturnCodeClass = nil;
 static NSString *gLoadFailure = nil;
-static BOOL gFFmpegInitDone = NO;
 
 #define YMFFmpegLog(fmt, ...) os_log([YMFFmpegHelpers logHandle], "[YouMod] " fmt, ##__VA_ARGS__)
 
@@ -32,40 +32,45 @@ static BOOL gFFmpegInitDone = NO;
 }
 
 + (void)ensureLoaded {
-    if (gFFmpegInitDone) return;
-    gFFmpegInitDone = YES;
-    NSString *root = [YMHelpers bundle].bundlePath;
-    if (root.length == 0) {
-        gLoadFailure = @"YouMod.bundle not found";
-        return;
-    }
-    for (NSString *library in [YMFFmpegHelpers libraries]) {
-        NSString *path = [YMFFmpegHelpers frameworkBinaryPathForRoot:root name:library];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-            gLoadFailure = [NSString stringWithFormat:@"missing %@", library];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *root = [YMHelpers bundle].bundlePath;
+        if (root.length == 0) {
+            gLoadFailure = @"YouMod.bundle not found";
+            return;
+        }
+        for (NSString *library in [YMFFmpegHelpers libraries]) {
+            NSString *path = [YMFFmpegHelpers frameworkBinaryPathForRoot:root name:library];
+            if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                gLoadFailure = [NSString stringWithFormat:@"missing %@", library];
+                YMFFmpegLog("ffmpeg unavailable: %{public}@", gLoadFailure);
+                return;
+            }
+            if (!dlopen(path.UTF8String, RTLD_NOW | RTLD_GLOBAL)) {
+                gLoadFailure = [NSString stringWithFormat:@"dlopen %@: %s", library, dlerror() ?: "unknown"];
+                YMFFmpegLog("ffmpeg unavailable: %{public}@", gLoadFailure);
+                return;
+            }
+        }
+        NSString *facade = [YMFFmpegHelpers frameworkBinaryPathForRoot:root name:@"ffmpegkit"];
+        if (!dlopen(facade.UTF8String, RTLD_NOW | RTLD_GLOBAL)) {
+            gLoadFailure = [NSString stringWithFormat:@"dlopen ffmpegkit: %s", dlerror() ?: "unknown"];
             YMFFmpegLog("ffmpeg unavailable: %{public}@", gLoadFailure);
             return;
         }
-        if (!dlopen(path.UTF8String, RTLD_NOW | RTLD_GLOBAL)) {
-            gLoadFailure = [NSString stringWithFormat:@"dlopen %@: %s", library, dlerror() ?: "unknown"];
+        Class ffmpegKitClass = NSClassFromString(@"FFmpegKit");
+        Class ffprobeKitClass = NSClassFromString(@"FFprobeKit");
+        Class returnCodeClass = NSClassFromString(@"ReturnCode");
+        if (!ffmpegKitClass || !ffprobeKitClass || !returnCodeClass) {
+            gLoadFailure = @"frameworks loaded but FFmpegKit, FFprobeKit or ReturnCode class absent";
             YMFFmpegLog("ffmpeg unavailable: %{public}@", gLoadFailure);
             return;
         }
-    }
-    NSString *facade = [YMFFmpegHelpers frameworkBinaryPathForRoot:root name:@"ffmpegkit"];
-    if (!dlopen(facade.UTF8String, RTLD_NOW | RTLD_GLOBAL)) {
-        gLoadFailure = [NSString stringWithFormat:@"dlopen ffmpegkit: %s", dlerror() ?: "unknown"];
-        YMFFmpegLog("ffmpeg unavailable: %{public}@", gLoadFailure);
-        return;
-    }
-    gFFmpegKitClass = NSClassFromString(@"FFmpegKit");
-    gReturnCodeClass = NSClassFromString(@"ReturnCode");
-    if (!gFFmpegKitClass || !gReturnCodeClass) {
-        gLoadFailure = @"frameworks loaded but FFmpegKit classes absent";
-        YMFFmpegLog("ffmpeg unavailable: %{public}@", gLoadFailure);
-        return;
-    }
-    YMFFmpegLog("ffmpeg ready (%{public}@)", root.lastPathComponent);
+        gFFmpegKitClass = ffmpegKitClass;
+        gFFprobeKitClass = ffprobeKitClass;
+        gReturnCodeClass = returnCodeClass;
+        YMFFmpegLog("ffmpeg ready (%{public}@)", root.lastPathComponent);
+    });
 }
 
 #pragma mark - Running
@@ -102,12 +107,12 @@ static BOOL gFFmpegInitDone = NO;
 
 BOOL YMFFmpegIsAvailable(void) {
     [YMFFmpegHelpers ensureLoaded];
-    return gFFmpegKitClass != nil;
+    return gFFmpegKitClass != nil && gFFprobeKitClass != nil && gReturnCodeClass != nil;
 }
 
 NSString *YMFFmpegUnavailableReason(void) {
     [YMFFmpegHelpers ensureLoaded];
-    if (gFFmpegKitClass) return nil;
+    if (gFFmpegKitClass && gFFprobeKitClass && gReturnCodeClass) return nil;
     return gLoadFailure ?: @"unknown";
 }
 
@@ -263,7 +268,7 @@ void YMFFmpegMux(NSURL *videoURL, NSURL *audioURL, NSArray<YMCaptionTrack *> *su
 
 NSDictionary *YMFFmpegProbe(NSURL *fileURL) {
     if (!fileURL.isFileURL || !YMFFmpegIsAvailable()) return nil;
-    Class probe = NSClassFromString(@"FFprobeKit");
+    Class probe = gFFprobeKitClass;
     SEL getInfo = NSSelectorFromString(@"getMediaInformation:");
     if (!probe || ![probe respondsToSelector:getInfo]) return nil;
     id session = ((id (*)(id, SEL, id))objc_msgSend)(probe, getInfo, fileURL.path);
